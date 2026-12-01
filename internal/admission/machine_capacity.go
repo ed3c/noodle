@@ -133,11 +133,14 @@ type machinePending struct {
 
 func canonicalCapacityPath(path string) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-		return errors.New("machine capacity path is not absolute and canonical")
+		return fmt.Errorf("machine capacity path is not absolute and canonical: %q", path)
 	}
 	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil || resolved != path {
-		return errors.New("machine capacity path contains an alias or unavailable component")
+	if err != nil {
+		return fmt.Errorf("machine capacity path %q has an unavailable component: %w", path, err)
+	}
+	if resolved != path {
+		return fmt.Errorf("machine capacity path %q contains an alias resolving to %q", path, resolved)
 	}
 	return nil
 }

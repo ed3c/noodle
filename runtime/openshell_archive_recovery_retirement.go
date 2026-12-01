@@ -16,6 +16,8 @@ import (
 	"github.com/poteto/noodle/worktree/archive"
 )
 
+const ArchiveRecoveryLocalBranchProofKind = "archive_recovery_local_branch_accepted"
+
 type ArchiveRecoveryVMRetirementReadback struct {
 	Retirement     CleanupSessionRetirement `json:"retirement"`
 	Custody        SessionReadbackFileRef   `json:"custody"`

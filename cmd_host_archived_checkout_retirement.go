@@ -82,8 +82,15 @@ func archivedCheckoutRetirementRun(ctx context.Context, project, request, instan
 	}
 	nativeOwner, ok := pool.Owners[binding.RequestID]
 	if !ok || nativeOwner.Current.HostInstanceID != instance || nativeOwner.Current.ProjectDir != project ||
+		nativeOwner.Current.HostDir != binding.HostDir || nativeOwner.Current.RequestID != binding.RequestID ||
+		nativeOwner.Original.RequestID != binding.RequestID ||
 		nativeOwner.Original.BinarySHA256 != binding.BinarySHA256 || nativeOwner.EnvironmentSHA != binding.EnvironmentSHA256 {
 		return result, errors.New("original archived request's native pool owner differs")
+	}
+	result["host_root"], result["request"] = binding.HostDir, requestRef
+	result["retirement_protocol"] = "archived-checkout-v1"
+	if !apply {
+		result["effects"] = []string{}
 	}
 	if apply {
 		guard, err := lockfile.TryLock(filepath.Join(binding.HostDir, "maintenance.lock"))
@@ -102,6 +109,9 @@ func archivedCheckoutRetirementRun(ctx context.Context, project, request, instan
 		}
 	}
 
+	if err = refuseSupersededArchiveRetirement(binding.HostDir, instance); err != nil {
+		return result, err
+	}
 	if hasIntent {
 		if plan.Schema != 1 || plan.Request != requestRef || plan.Generation.ID != instance ||
 			plan.OwnerBefore.Current.RequestID != binding.RequestID || plan.OwnerBefore.Current.HostDir != binding.HostDir ||
@@ -146,7 +156,7 @@ func archivedCheckoutRetirementRun(ctx context.Context, project, request, instan
 	} else if err = plan.verify(source); err != nil {
 		return result, err
 	}
-	result["request"], result["archived_head"], result["archive"] = requestRef, plan.Head, source.checkout.Archive
+	result["archived_head"], result["archive"] = plan.Head, source.checkout.Archive
 	if hasIntent || apply {
 		result["intent"] = intent
 	}
@@ -177,6 +187,24 @@ func archivedCheckoutRetirementRun(ctx context.Context, project, request, instan
 		return result, errors.New("original archived release did not reach its held terminal boundary")
 	}
 	return finishArchivedCheckoutRetirement(ctx, plan, intent, source, result, apply, next)
+}
+
+// A prior cold handoff retains its pinned executor. Even a partial old
+// journal prevents this owner from taking a second release or Gateway offer.
+func refuseSupersededArchiveRetirement(root, instance string) error {
+	if _, err := os.Lstat(filepath.Join(root, "g", instance, "legacy-completed-detach")); err == nil {
+		return errors.New("original archived checkout is held by the prior retirement executor")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	marker, err := readHostBootstrap(root)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err == nil && marker.Phase == "legacy-completed-settlement" {
+		return errors.New("original archived checkout is held by the prior retirement executor")
+	}
+	return nil
 }
 
 func saveArchivedRetirementRecord(path string, value any) (loopruntime.SessionReadbackFileRef, error) {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,73 @@ import (
 	"github.com/poteto/noodle/internal/procx"
 	loopruntime "github.com/poteto/noodle/runtime"
 )
+
+func TestMacGoalHostCommandsPreserveOneOriginalRoot(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS Goal Host storage")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(root, "home")
+	t.Setenv("HOME", home)
+	goal := filepath.Join(root, "goal.json")
+	if err := os.WriteFile(goal, []byte(`{"goal":"isolated original Goal"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	goalRef, err := loopruntime.ReadSessionReadbackFile(goal, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	library := filepath.Join(home, "noodle-library")
+	cache := filepath.Join(home, "Library", "Caches", "noodle")
+	if chosen, err := goalHostStateRoot(goal); err != nil || chosen != library {
+		t.Fatalf("new Goal lost its library root: %s %v", chosen, err)
+	}
+	ensure := func() error {
+		cmd := newHostGoalEnsureCmd()
+		cmd.SetArgs([]string{"--goal-file", goal})
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetErr(&bytes.Buffer{})
+		return cmd.Execute()
+	}
+	for _, original := range []string{library, cache} {
+		t.Run(filepath.Base(original), func(t *testing.T) {
+			path := goalSelectionPath(original, goalRef)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := ensure(); err == nil || !strings.Contains(err.Error(), "unexpected end of JSON input") {
+				t.Fatalf("ensure did not read the original selection: %v", err)
+			}
+			if err := saveGoalHostSelection(path, goalHostSelection{Schema: 2, Goal: goalRef, Phase: "materializing"}); err != nil {
+				t.Fatal(err)
+			}
+			retire := newHostEmptyRetirementCmd()
+			retire.SetArgs([]string{"--goal-file", goal})
+			retire.SetOut(&bytes.Buffer{})
+			retire.SetErr(&bytes.Buffer{})
+			if err := retire.Execute(); err == nil || err.Error() != "original Goal Host has an unresolved preparation" {
+				t.Fatalf("retire-empty did not read the original selection: %v", err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for _, original := range []string{library, cache} {
+		if err := os.WriteFile(goalSelectionPath(original, goalRef), []byte("{"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ensure(); err == nil || !strings.Contains(err.Error(), "multiple native roots") {
+		t.Fatalf("ensure selected an ambiguous Goal: %v", err)
+	}
+}
 
 func ensureFixtureGoalHost(ctx context.Context, root, goalFile, template, binary, operation string, launch func(context.Context, string, string) error) (goalHostResult, error) {
 	return ensureGoalHost(ctx, root, goalFile, template, binary, operation, launch, func(_ context.Context, root string, selected goalHostSelection, _ loopruntime.OpenShellProfile) (goalHostSelection, error) {

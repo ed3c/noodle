@@ -100,6 +100,21 @@ func TestCompletedCheckoutPreservesBranchAndReleasesVerificationCopy(t *testing.
 	}
 	ctx := context.Background()
 	expected := completedCheckoutCandidate(t, app)
+	canonical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := app.ReadCheckoutIdentity(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.ReclaimArchiveCheckout(ctx, "retained-candidate", "local-archive", expected, policy, identity, true); err == nil ||
+		!strings.Contains(err.Error(), "original pinned Worktrunk policy") {
+		t.Fatalf("local archive checkout fell back to Git without Worktrunk: %v", err)
+	}
+	if _, err := archive.ReadCheckoutPacket(policy, "local-archive"); !os.IsNotExist(err) {
+		t.Fatal("refusal created preservation effects", err)
+	}
 	if err := app.CompletedCheckout(ctx, "retained-candidate", "completed-operation", expected, policy, false); err != nil {
 		t.Fatal("read-only readiness", err)
 	}
@@ -143,6 +158,203 @@ func TestCompletedCheckoutPreservesBranchAndReleasesVerificationCopy(t *testing.
 	}
 	if err = app.CompletedCheckout(ctx, "retained-candidate", "completed-operation", expected, policy, true); err != nil {
 		t.Fatal("same operation did not read its known result", err)
+	}
+}
+
+func TestCompletedCheckoutUsesPinnedWorktrunk(t *testing.T) {
+	tool := os.Getenv("NOODLE_TEST_WORKTRUNK")
+	if tool == "" {
+		t.Skip("set NOODLE_TEST_WORKTRUNK to the pinned Worktrunk executable")
+	}
+	digest, err := archive.FileHash(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, policy := completedCheckoutFixture(t)
+	cfg, err := archive.LoadConfig(policy.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Worktrunk = &archive.FileRef{Path: tool, SHA256: strings.Repeat("0", 64)}
+	setPin := func() {
+		t.Helper()
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(policy.Path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if policy.SHA256, err = archive.FileHash(policy.Path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPin()
+	ctx := context.Background()
+	const operation = "worktrunk-completed"
+	const name = "retained-candidate"
+	const link = ".claude/hooks"
+	const target = "../.agents/hooks"
+	const absentLink = ".claude/agents"
+	const absentTarget = "../.agents/agents"
+	path := WorktreePath(app.Root, name)
+	for _, dir := range []string{".claude", ".agents/hooks"} {
+		if err = os.MkdirAll(filepath.Join(path, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = os.WriteFile(filepath.Join(path, ".agents/hooks/evidence"), []byte("original hook data\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(path, link)
+	if err = os.Symlink(target, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	linkMetadata, err := archive.ReadMetadata(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const attr = "com.noodle.fixture.original-link"
+	const attrValue = "b3JpZ2luYWwgbGluayBldmlkZW5jZQ=="
+	linkMetadata.Xattrs[attr] = attrValue
+	if err = archive.ApplyMetadata(linkPath, linkMetadata, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(absentTarget, filepath.Join(path, absentLink)); err != nil {
+		t.Fatal(err)
+	}
+	runGitIn(t, path, "add", "--", ".agents/hooks/evidence", link, absentLink)
+	runGitIn(t, path, "commit", "-m", "retain the original tracked internal links")
+	expected := completedCheckoutCandidate(t, app)
+	identity, err := app.ReadCheckoutIdentity(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = app.CompletedCheckout(ctx, name, operation, expected, policy, true); err == nil || !strings.Contains(err.Error(), "original Worktrunk executable differs") {
+		t.Fatal("drift in original executable did not refuse", err)
+	}
+	if _, err = os.Stat(path); err != nil {
+		t.Fatal("drift in original executable fell back to checkout removal", err)
+	}
+	if _, err = archive.ReadCheckoutPacket(policy, operation); !os.IsNotExist(err) {
+		t.Fatal("refused pin began checkout preservation", err)
+	}
+	cfg.Worktrunk.SHA256 = digest
+	setPin()
+	if err = app.ReclaimArchiveCheckout(ctx, name, operation, expected, policy, identity, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("Worktrunk checkout remains", err)
+	}
+	if after, err := app.gitOutput("rev-parse", expected.Branch); err != nil || after != expected.Head {
+		t.Fatal("Worktrunk cleanup did not retain the original branch", after, expected.Head, err)
+	}
+	packet, err := archive.ReadCheckoutPacket(policy, operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = archive.ReadCheckoutReclamation(packet); err != nil {
+		t.Fatal("original Worktrunk removal or archive verification release remains unresolved", err)
+	}
+	entry := packet.Tree.Entries[link]
+	if entry.Kind != "link" || entry.Target != target || entry.Mode != 0 || entry.Metadata.Xattrs[attr] != attrValue {
+		t.Fatalf("archive did not preserve the original link tuple: %+v", entry)
+	}
+	if entry := packet.Tree.Entries[absentLink]; entry.Kind != "link" || entry.Target != absentTarget || entry.Mode != 0 {
+		t.Fatalf("archive did not preserve the link to its originally absent leaf: %+v", entry)
+	}
+	if _, present := packet.Tree.Entries[".agents/agents"]; present {
+		t.Fatal("archive materialized an originally absent leaf")
+	}
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields []json.RawMessage
+	if err = json.Unmarshal(raw, &fields); err != nil || len(fields) != 3 {
+		t.Fatalf("archived link no longer fits the original reader's three-field tuple: %s %v", raw, err)
+	}
+	restoreRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(restoreRoot, "restore-tracked-link")
+	if err = archive.RestoreCheckoutRecovery(packet, destination); err != nil {
+		t.Fatal("removed checkout could not be restored from its archive", err)
+	}
+	restoredLink := filepath.Join(destination, "checkout", link)
+	actual, err := os.Readlink(restoredLink)
+	if err != nil || actual != target {
+		t.Fatalf("restored original link text differs: %q %v", actual, err)
+	}
+	actual, err = os.Readlink(filepath.Join(destination, "checkout", absentLink))
+	if err != nil || actual != absentTarget {
+		t.Fatalf("restored link to the absent leaf differs: %q %v", actual, err)
+	}
+	if _, err = os.Lstat(filepath.Join(destination, "checkout", ".agents/agents")); !os.IsNotExist(err) {
+		t.Fatalf("restored target changed from originally absent: %v", err)
+	}
+	restoredMeta, err := archive.ReadMetadata(restoredLink)
+	if err != nil || restoredMeta.Xattrs[attr] != attrValue {
+		t.Fatalf("restored original link metadata differs: %+v %v", restoredMeta, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(destination, "checkout", ".agents/hooks/evidence")); err != nil ||
+		string(data) != "original hook data\n" {
+		t.Fatalf("restored original target data differs: %q %v", data, err)
+	}
+}
+
+func TestLegacyArchiveCheckoutUsesSuccessorWorktrunkWithoutChangingPolicy(t *testing.T) {
+	tool := os.Getenv("NOODLE_TEST_WORKTRUNK")
+	if tool == "" {
+		t.Skip("set NOODLE_TEST_WORKTRUNK to the pinned Worktrunk executable")
+	}
+	digest, err := archive.FileHash(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, policy := completedCheckoutFixture(t)
+	before, err := os.ReadFile(policy.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name, operation = "retained-candidate", "legacy-local-archive"
+	checkout := WorktreePath(app.Root, name)
+	identity, err := app.ReadCheckoutIdentity(checkout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := completedCheckoutCandidate(t, app)
+	ctx := context.Background()
+	if err = app.ReclaimLegacyArchiveCheckout(ctx, name, operation, expected, policy, identity,
+		archive.FileRef{Path: tool, SHA256: strings.Repeat("0", 64)}); err == nil {
+		t.Fatal("wrong tool digest was accepted or fell back to Git")
+	}
+	if _, err = archive.ReadCheckoutPacket(policy, operation); !os.IsNotExist(err) {
+		t.Fatalf("unverified pin changed the archive owner: %v", err)
+	}
+	ref := archive.FileRef{Path: tool, SHA256: digest}
+	if err = app.ReclaimLegacyArchiveCheckout(ctx, name, operation, expected, policy, identity, ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Lstat(checkout); !os.IsNotExist(err) {
+		t.Fatalf("checkout remains after anchored Worktrunk removal: %v", err)
+	}
+	retained, err := app.gitOutput("rev-parse", expected.Branch)
+	if err != nil || retained != expected.Head {
+		t.Fatalf("original branch changed: %s %v", retained, err)
+	}
+	after, err := os.ReadFile(policy.Path)
+	if err != nil || string(after) != string(before) {
+		t.Fatalf("original frozen archive policy changed: %v", err)
+	}
+	packet, err := archive.ReadCheckoutPacket(policy, operation)
+	if err != nil || packet.Request.Config != policy {
+		t.Fatalf("retained archive changed policy identity: %+v %v", packet.Request.Config, err)
+	}
+	if _, err = archive.ReadCheckoutReclamation(packet); err != nil {
+		t.Fatal("Worktrunk did not close original checkout evidence:", err)
 	}
 }
 

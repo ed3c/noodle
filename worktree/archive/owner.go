@@ -32,6 +32,7 @@ type Config struct {
 	ItemTimeoutSeconds int                     `json:"item_timeout_seconds"`
 	ExternalOwnerRoots []string                `json:"external_owner_roots"`
 	Recipes            map[string]CommitRecipe `json:"commit_recipes"`
+	Worktrunk          *FileRef                `json:"worktrunk,omitempty"`
 }
 
 func DefaultConfigPath() string {

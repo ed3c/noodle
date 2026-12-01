@@ -108,6 +108,12 @@ func (l *Loop) spawnCookAdmitted(ctx context.Context, cand dispatchCandidate, or
 	}
 
 	name := cookBaseName(cand.OrderID, cand.StageIndex, stage.TaskKey)
+	if taskScope != nil {
+		if name == taskScope.IntegrationBranch {
+			return fmt.Errorf("local task worker branch collides with the integration branch")
+		}
+		taskScope.CommitRef = "refs/heads/" + name
+	}
 
 	preserveReview, err := l.localTaskRevisionForDispatch(cand, opts.attempt)
 	if err != nil {

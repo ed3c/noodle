@@ -18,16 +18,26 @@ import (
 )
 
 type exitedArchiveReclamation struct {
-	app       *worktree.App
-	budget    *admission.Budget
-	profile   loopruntime.OpenShellProfile
-	policy    archive.FileRef
-	name      string
-	operation string
-	checkout  *archive.CheckoutReclamationEvidence
+	app         *worktree.App
+	budget      *admission.Budget
+	profile     loopruntime.OpenShellProfile
+	policy      archive.FileRef
+	name        string
+	operation   string
+	checkout    *archive.CheckoutReclamationEvidence
+	localBranch bool
+	legacyTool  *archive.FileRef
 }
 
 func prepareExitedArchiveReclamation(ctx context.Context, directory string, fence *archiveRecoveryHostExitFence) (*exitedArchiveReclamation, error) {
+	tool, err := readArchiveRecoveryActivationWorktrunk(fence)
+	if err != nil {
+		return nil, err
+	}
+	return prepareExitedArchiveReclamationWithWorktrunk(ctx, directory, fence, tool)
+}
+
+func prepareExitedArchiveReclamationWithWorktrunk(ctx context.Context, directory string, fence *archiveRecoveryHostExitFence, legacyTool *archive.FileRef) (*exitedArchiveReclamation, error) {
 	d := fence.Scope
 	project := fence.Request.ProjectDir
 	var control worktree.TaskControl
@@ -62,6 +72,13 @@ func prepareExitedArchiveReclamation(ctx context.Context, directory string, fenc
 	}
 	policy, err := exitedArchivePolicy(source, roots)
 	if err != nil {
+		return nil, err
+	}
+	localBranch, err := isArchiveRecoveryLocalBranch(d.LandingProof)
+	if err != nil {
+		return nil, err
+	}
+	if err = verifyExitedArchiveWorktrunk(ctx, policy, localBranch, legacyTool, project, hostBaselineEnvironment(fence.Owner.HostRoot)); err != nil {
 		return nil, err
 	}
 	quota := filepath.Join(fence.Owner.HostRoot, "quota")
@@ -106,7 +123,30 @@ func prepareExitedArchiveReclamation(ctx context.Context, directory string, fenc
 	if err = loopruntime.ObserveOpenShellArchiveRecoveryAfterExit(ctx, fence.RuntimeDir, d.ContextID, profile, fence.Disposition, fence.Custody, checkout); err != nil {
 		return nil, err
 	}
-	return &exitedArchiveReclamation{app: app, budget: budget, profile: profile, policy: policy, name: name, operation: operation, checkout: checkout}, nil
+	return &exitedArchiveReclamation{app: app, budget: budget, profile: profile, policy: policy, name: name, operation: operation, checkout: checkout, localBranch: localBranch, legacyTool: legacyTool}, nil
+}
+
+func verifyExitedArchiveWorktrunk(ctx context.Context, policy archive.FileRef, localBranch bool, legacyTool *archive.FileRef, project string, environ []string) error {
+	if !localBranch {
+		if legacyTool != nil {
+			return fmt.Errorf("legacy Worktrunk binding requires the original local branch approval")
+		}
+		return nil
+	}
+	cfg, err := archive.LoadConfig(policy.Path)
+	if err != nil {
+		return err
+	}
+	if legacyTool != nil {
+		if cfg.Worktrunk != nil {
+			return fmt.Errorf("legacy Worktrunk cannot replace the original policy pin")
+		}
+		return worktree.PreflightLegacyWorktrunkRemoval(ctx, *legacyTool, project, environ)
+	}
+	if cfg.Worktrunk == nil {
+		return fmt.Errorf("local archive checkout removal requires the original pinned Worktrunk policy or a bound successor Worktrunk")
+	}
+	return nil
 }
 
 func exitedArchivePolicy(binding map[string]string, roots []string) (archive.FileRef, error) {
@@ -244,7 +284,12 @@ func callExitedArchiveRecoveryReclaim(ctx context.Context, ref loopruntime.Sessi
 		}
 		if exited.checkout == nil {
 			expected := worktree.CheckoutCandidate{Head: d.Head, Tree: d.Tree, Branch: d.Checkout.Ref}
-			if err = exited.app.ReclaimArchiveCheckout(ctx, exited.name, exited.operation, expected, exited.policy, d.Checkout); err != nil {
+			if exited.legacyTool != nil {
+				err = exited.app.ReclaimLegacyArchiveCheckout(ctx, exited.name, exited.operation, expected, exited.policy, d.Checkout, *exited.legacyTool)
+			} else {
+				err = exited.app.ReclaimArchiveCheckout(ctx, exited.name, exited.operation, expected, exited.policy, d.Checkout, exited.localBranch)
+			}
+			if err != nil {
 				return err
 			}
 			packet, err := archive.ReadCheckoutPacket(exited.policy, exited.operation)

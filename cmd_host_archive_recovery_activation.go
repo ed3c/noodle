@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ type archiveRecoveryActivationPlan struct {
 	Request     loopruntime.SessionReadbackFileRef `json:"request"`
 	Successor   loopruntime.SessionReadbackFileRef `json:"successor"`
 	Scope       hostOperatorNativeScope            `json:"native_scope"`
+	Worktrunk   *archive.FileRef                   `json:"legacy_worktrunk,omitempty"`
 }
 
 type archiveRecoveryActivationResult struct {
@@ -48,6 +50,7 @@ type archiveRecoveryActivationResult struct {
 	GatewayPID     int                                 `json:"gateway_pid"`
 	DriverPID      int                                 `json:"driver_pid"`
 	Activation     *loopruntime.SessionReadbackFileRef `json:"activation,omitempty"`
+	Worktrunk      *archive.FileRef                    `json:"legacy_worktrunk,omitempty"`
 }
 
 // Project the bound activation separately from the reclaim continuation. A
@@ -72,16 +75,24 @@ func observeArchiveRecoveryActivation(ref loopruntime.SessionReadbackFileRef, d 
 }
 
 func newArchiveRecoveryActivationCmd() *cobra.Command {
-	var path, sha string
-	var planOnly, retire, resume bool
+	var path, sha, toolPath, toolSHA string
+	var planOnly, retire, resume, bindWorktrunk bool
 	cmd := &cobra.Command{Use: archiveRecoveryActivationOperation, Short: "Qualify and fence the original archive recovery controller from its successor", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if planOnly && (retire || resume) || retire && resume {
+			if planOnly && (retire || resume || bindWorktrunk) || retire && (resume || bindWorktrunk) || resume && bindWorktrunk {
 				return errors.New("archive activation observation, retirement and rollback are separate operations")
+			}
+			var tool *archive.FileRef
+			if toolPath != "" || toolSHA != "" || bindWorktrunk {
+				_, digestErr := hex.DecodeString(toolSHA)
+				if !filepath.IsAbs(toolPath) || len(toolSHA) != 64 || digestErr != nil || !(planOnly || bindWorktrunk) {
+					return errors.New("archive activation legacy Worktrunk requires an absolute path and exact digest for observation or binding")
+				}
+				tool = &archive.FileRef{Path: toolPath, SHA256: toolSHA}
 			}
 			ctx, cancel := context.WithTimeout(cmd.Context(), archiveRecoveryReclaimTimeout)
 			defer cancel()
-			result, err := activateOriginalArchiveRecovery(ctx, loopruntime.SessionReadbackFileRef{Path: path, SHA256: sha}, planOnly, retire, resume)
+			result, err := activateOriginalArchiveRecovery(ctx, loopruntime.SessionReadbackFileRef{Path: path, SHA256: sha}, planOnly, retire, resume, tool, bindWorktrunk)
 			if err != nil {
 				return err
 			}
@@ -92,12 +103,15 @@ func newArchiveRecoveryActivationCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&planOnly, "plan-only", false, "Read the original Owner's activation prerequisites without effects")
 	cmd.Flags().BoolVar(&retire, "allow-controller-retirement", false, "Allow retirement of only the exact fenced controller after fresh proof")
 	cmd.Flags().BoolVar(&resume, "resume-original", false, "Undo a reversible suspension before any retirement intent")
+	cmd.Flags().BoolVar(&bindWorktrunk, "bind-worktrunk", false, "Bind one legacy Worktrunk to the original recovery without fencing or controlling the Host")
+	cmd.Flags().StringVar(&toolPath, "worktrunk-file", "", "Approved immutable Worktrunk for a legacy local policy without a pin")
+	cmd.Flags().StringVar(&toolSHA, "expected-worktrunk-sha256", "", "Exact digest of the approved legacy Worktrunk executable")
 	_ = cmd.MarkFlagRequired("disposition-file")
 	_ = cmd.MarkFlagRequired("expected-disposition-sha256")
 	return cmd
 }
 
-func activateOriginalArchiveRecovery(ctx context.Context, ref loopruntime.SessionReadbackFileRef, planOnly, retire, resume bool) (archiveRecoveryActivationResult, error) {
+func activateOriginalArchiveRecovery(ctx context.Context, ref loopruntime.SessionReadbackFileRef, planOnly, retire, resume bool, worktrunk *archive.FileRef, bindWorktrunk bool) (archiveRecoveryActivationResult, error) {
 	result := archiveRecoveryActivationResult{Disposition: ref, OriginalReturn: "UNKNOWN", Effects: []string{}}
 	if resume {
 		return revertOriginalArchiveRecovery(ctx, result)
@@ -106,7 +120,7 @@ func activateOriginalArchiveRecovery(ctx context.Context, ref loopruntime.Sessio
 	if err != nil {
 		return result, err
 	}
-	fence, err := readVerifiedArchiveRecoveryFence(ref, in)
+	fence, err := readVerifiedArchiveRecoveryFence(ctx, ref, in)
 	if err != nil {
 		return result, err
 	}
@@ -136,19 +150,19 @@ func activateOriginalArchiveRecovery(ctx context.Context, ref loopruntime.Sessio
 			owner.Contexts[0].ContextID != fence.Scope.ContextID || len(owner.Resident.Contexts) != 1 {
 			return result, errors.New("archive activation original Host and Gateway must serve only this attempt")
 		}
-		plan = archiveRecoveryActivationPlan{Schema: 1, Disposition: ref, Request: fence.Scope.Request, Successor: result.Successor, Scope: *scope}
+		plan = archiveRecoveryActivationPlan{Schema: 1, Disposition: ref, Request: fence.Scope.Request, Successor: result.Successor, Scope: *scope, Worktrunk: worktrunk}
 	} else if err != nil {
 		return result, err
 	} else {
 		result.Activation = &activation
+		if worktrunk != nil && (plan.Worktrunk == nil || *plan.Worktrunk != *worktrunk) {
+			return result, errors.New("archive activation original Worktrunk binding changed")
+		}
 	}
-	if plan.Schema != 1 || plan.Disposition != ref || plan.Request != fence.Scope.Request || plan.Successor != result.Successor ||
-		plan.Scope.Host.Binary != fence.Owner.ExecutionBinary || plan.Scope.Host.Process.PID != fence.Generation.Process.PID {
-		return result, errors.New("archive activation successor or original Owner changed")
-	}
-	if err = archiveRecoveryActivationScope(plan.Scope, fence.Generation); err != nil {
+	if err = validateArchiveRecoveryActivationPlan(plan, fence, result.Successor); err != nil {
 		return result, err
 	}
+	result.Worktrunk = plan.Worktrunk
 	if result.Activation != nil {
 		reclaimed, err := readOriginalArchiveRecoveryReclamation(ref, fence.Scope)
 		if err != nil {
@@ -166,11 +180,11 @@ func activateOriginalArchiveRecovery(ctx context.Context, ref loopruntime.Sessio
 		return result, err
 	}
 	qualify := func(ctx context.Context) error {
-		fresh, err := readVerifiedArchiveRecoveryFence(ref, in)
+		fresh, err := readVerifiedArchiveRecoveryFence(ctx, ref, in)
 		if err != nil || !reflect.DeepEqual(fresh.Owner, fence.Owner) || fresh.Custody != fence.Custody {
 			return fmt.Errorf("archive activation Original Owner or custody changed: %v", err)
 		}
-		if _, err = prepareExitedArchiveReclamation(ctx, directory, fresh); err != nil {
+		if _, err = prepareExitedArchiveReclamationWithWorktrunk(ctx, directory, fresh, plan.Worktrunk); err != nil {
 			return err
 		}
 		exited := verifyOriginalArchiveHostKernelExit(fresh.Generation.Process) == nil
@@ -188,6 +202,18 @@ func activateOriginalArchiveRecovery(ctx context.Context, ref loopruntime.Sessio
 			return result, err
 		}
 		result.Status = "archive_recovery_activation_qualified"
+		if plan.Worktrunk != nil {
+			if result.Activation != nil {
+				result.Status = "archive_recovery_worktrunk_bound"
+			} else {
+				result.Status = "archive_recovery_worktrunk_qualified"
+				result.Next = &archiveRecoveryNext{Owner: "Noodle", Kind: "executable",
+					Operation: "bind-archive-recovery-worktrunk", Executable: result.Successor,
+					Argv: []string{result.Successor.Path, "openshell", "progress-maintenance", archiveRecoveryActivationOperation,
+						"--disposition-file", ref.Path, "--expected-disposition-sha256", ref.SHA256, "--bind-worktrunk",
+						"--worktrunk-file", plan.Worktrunk.Path, "--expected-worktrunk-sha256", plan.Worktrunk.SHA256}}
+			}
+		}
 		return result, nil
 	}
 	steps := archiveRecoveryActivation{
@@ -195,13 +221,13 @@ func activateOriginalArchiveRecovery(ctx context.Context, ref loopruntime.Sessio
 		plan: plan, generation: fence.Generation,
 		locks: []string{filepath.Join(in.runtimeDir, "control.lock"), filepath.Join(in.session, "maintenance.lock")},
 		validateOwner: func() error {
-			fresh, err := readVerifiedArchiveRecoveryFence(ref, in)
+			fresh, err := readVerifiedArchiveRecoveryFence(ctx, ref, in)
 			if err != nil || !reflect.DeepEqual(fresh.Owner, fence.Owner) || fresh.Custody != fence.Custody {
 				return fmt.Errorf("archive activation original attempt identity or custody changed: %v", err)
 			}
 			return nil
 		},
-		qualify: qualify,
+		qualify: qualify, bindOnly: bindWorktrunk,
 	}
 	result.Status, result.Effects, err = steps.run(ctx, retire, false)
 	if err != nil {
@@ -213,6 +239,40 @@ func activateOriginalArchiveRecovery(ctx context.Context, ref loopruntime.Sessio
 	}
 	result.Activation = &activation
 	return result, nil
+}
+
+func validateArchiveRecoveryActivationPlan(plan archiveRecoveryActivationPlan, fence *archiveRecoveryHostExitFence, successor loopruntime.SessionReadbackFileRef) error {
+	if plan.Schema != 1 || plan.Disposition != fence.Disposition || plan.Request != fence.Scope.Request || plan.Successor != successor ||
+		plan.Scope.Host.Binary != fence.Owner.ExecutionBinary || plan.Scope.Host.Process.PID != fence.Generation.Process.PID {
+		return errors.New("archive activation successor or original Owner changed")
+	}
+	return archiveRecoveryActivationScope(plan.Scope, fence.Generation)
+}
+
+// The already locked original exit owner can reuse a pin recorded before
+// independent exit. The binding is neither the exit proof nor a new owner.
+func readArchiveRecoveryActivationWorktrunk(fence *archiveRecoveryHostExitFence) (*archive.FileRef, error) {
+	var plan archiveRecoveryActivationPlan
+	if _, err := loopruntime.ReadSessionReadbackFile(filepath.Join(filepath.Dir(fence.Disposition.Path), archiveRecoveryActivationFile), &plan); os.IsNotExist(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if plan.Worktrunk == nil {
+		return nil, nil
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	successor, err := hostReadbackBinaryRef(executable)
+	if err != nil || successor == fence.Owner.ExecutionBinary {
+		return nil, fmt.Errorf("archive activation legacy Worktrunk successor unavailable: %v", err)
+	}
+	if err = validateArchiveRecoveryActivationPlan(plan, fence, successor); err != nil {
+		return nil, err
+	}
+	return plan.Worktrunk, nil
 }
 
 func revertOriginalArchiveRecovery(ctx context.Context, result archiveRecoveryActivationResult) (archiveRecoveryActivationResult, error) {
@@ -268,10 +328,17 @@ type archiveRecoveryActivation struct {
 	locks         []string
 	validateOwner func() error
 	qualify       func(context.Context) error
+	bindOnly      bool
 }
 
 func (a archiveRecoveryActivation) run(ctx context.Context, retire, resume bool) (string, []string, error) {
 	effects := []string{}
+	if a.bindOnly && (a.plan.Worktrunk == nil || retire || resume) {
+		return "", effects, errors.New("archive Worktrunk binding cannot control the original Host")
+	}
+	if a.plan.Worktrunk != nil && !a.bindOnly {
+		return "", effects, errors.New("legacy archive Worktrunk binding requires independent graceful Host exit")
+	}
 	// Old clients check bootstrap.json before admission. The exact generation
 	// socket can bypass that marker, so keep the original pool lock through the
 	// kernel suspension and check for in-flight admissions under that same lock.
@@ -305,6 +372,7 @@ func (a archiveRecoveryActivation) run(ctx context.Context, retire, resume bool)
 	if err == nil && string(bound) != string(planRaw) || os.IsNotExist(err) && resume {
 		return "", effects, errors.New("archive activation saved Owner plan differs")
 	}
+	newPlan := os.IsNotExist(err)
 	markerPath := filepath.Join(a.root, "bootstrap.json")
 	markerRaw, err := archiveRecoveryActivationMarker(a.root, a.generation, a.plan)
 	if err != nil {
@@ -320,6 +388,18 @@ func (a archiveRecoveryActivation) run(ctx context.Context, retire, resume bool)
 	}
 	if _, err = os.Lstat(a.controlPath("resume")); !os.IsNotExist(err) {
 		return "", effects, errors.New("archive activation already has a rollback intent")
+	}
+	if a.bindOnly {
+		if err = a.qualify(ctx); err != nil {
+			return "", effects, err
+		}
+		if newPlan {
+			if err = saveHostStorageBytes(path, planRaw); err != nil {
+				return "", effects, err
+			}
+			effects = append(effects, "archive_recovery_worktrunk_binding_recorded")
+		}
+		return "archive_recovery_worktrunk_bound", effects, nil
 	}
 	if err = saveHostStorageBytes(path, planRaw); err != nil {
 		return "", effects, err

@@ -434,6 +434,24 @@ func (l *Loop) Run(ctx context.Context) error {
 	for {
 		select {
 		case request := <-l.releaseRequests:
+			if request.archiveShutdown != nil {
+				if err := request.ctx.Err(); err != nil {
+					request.reply <- err
+					continue
+				}
+				ref, err := l.archiveRecoveryShutdownCandidate()
+				request.archiveShutdown.disposition = ref
+				request.reply <- err
+				if err == nil {
+					select {
+					case <-request.archiveShutdown.confirmed:
+						return l.runArchiveRecoveryShutdown(ctx, ref, ticker.C)
+					case <-ctx.Done():
+						return nil
+					}
+				}
+				continue
+			}
 			err := request.ctx.Err()
 			if err == nil {
 				if request.archiveRecovery != nil {

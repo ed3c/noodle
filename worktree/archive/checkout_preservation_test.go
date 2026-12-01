@@ -526,6 +526,146 @@ func TestCheckoutPreservationIndependentRefusals(t *testing.T) {
 	}
 }
 
+func TestCheckoutPreservationRefusesUnprovenCheckoutLinks(t *testing.T) {
+	for _, variant := range []struct {
+		name, rel, target string
+		tracked           bool
+	}{
+		{"ignored link", "artifact", "code.txt", false},
+		{"tracked escape", ".claude/hooks", "../../repo/code.txt", true},
+		{"tracked absolute target", ".claude/hooks", "/external/hooks", true},
+		{"tracked link lacks an intermediate directory", ".claude/hooks", "../missing/leaf", true},
+		{"tracked link crosses a missing directory before dot-dot", ".claude/hooks", "../missing/../code.txt", true},
+		{"tracked link crosses another link before dot-dot", ".claude/hooks", "../alias/../code.txt", true},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			r, c := checkoutFixture(t, "absent")
+			link := filepath.Join(r.Identity.Path, variant.rel)
+			if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(variant.target, link); err != nil {
+				t.Fatal(err)
+			}
+			if variant.name == "tracked link crosses another link before dot-dot" {
+				fixtureWrite(t, filepath.Join(r.Identity.Path, "dir", "data"), []byte("tracked target"))
+				if err := os.Symlink("dir", filepath.Join(r.Identity.Path, "alias")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if variant.tracked {
+				fixtureGit(t, r.Identity.Path, "add", ".")
+				fixtureGit(t, r.Identity.Path, "commit", "-m", "accept fixture link")
+				r.Identity.Head = fixtureGit(t, r.Identity.Path, "rev-parse", "HEAD")
+			} else {
+				r.Ignored = []CheckoutDisposition{{Path: variant.rel, Owner: "worktree", Disposition: "PRESERVE"}}
+			}
+			if _, err := PrepareCheckout(r); err == nil || !strings.Contains(err.Error(), "checkout symlink HOLD: "+variant.rel) {
+				t.Fatalf("unproven checkout link was not refused: %v", err)
+			}
+			if _, err := os.Lstat(checkoutSourceReservationPath(c, r)); !os.IsNotExist(err) {
+				t.Fatalf("unproven link wrote archive reservation: %v", err)
+			}
+		})
+	}
+}
+
+func TestCheckoutPreservationRequiresMissingLinkLeafInGitAndCheckout(t *testing.T) {
+	r, c := checkoutFixture(t, "absent")
+	const rel = ".claude/agents"
+	const target = "../.agents/agents"
+	leaf := filepath.Join(r.Identity.Path, ".agents", "agents")
+	fixtureWrite(t, filepath.Join(r.Identity.Path, ".agents", "keep.txt"), []byte("original tracked parent"))
+	path := filepath.Join(r.Identity.Path, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, r.Identity.Path, "add", ".")
+	fixtureGit(t, r.Identity.Path, "commit", "-m", "accept original link to an absent leaf")
+	r.Identity.Head = fixtureGit(t, r.Identity.Path, "rev-parse", "HEAD")
+	source, err := inspectCheckout(c, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	absent, err := Capture(source.Path, source.Excluded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = checkCheckoutDisposition(r, source, absent); err != nil {
+		t.Fatal("original absent link leaf did not pass", err)
+	}
+	fixtureWrite(t, leaf, []byte("entry appeared after the checkout capture"))
+	if err = checkCheckoutDisposition(r, source, absent); err == nil || !strings.Contains(err.Error(), "missing link target is present") {
+		t.Fatalf("checkout drift was accepted as an absent leaf: %v", err)
+	}
+
+	fixtureGit(t, r.Identity.Path, "add", "--", ".agents/agents")
+	fixtureGit(t, r.Identity.Path, "commit", "-m", "accept a tracked target for the original link")
+	r.Identity.Head = fixtureGit(t, r.Identity.Path, "rev-parse", "HEAD")
+	source, err = inspectCheckout(c, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(leaf); err != nil {
+		t.Fatal(err)
+	}
+	absent, err = Capture(source.Path, source.Excluded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = checkCheckoutDisposition(r, source, absent); err == nil || !strings.Contains(err.Error(), "missing link target exists in the original Git commit") {
+		t.Fatalf("missing tracked content was accepted as an original absent leaf: %v", err)
+	}
+}
+
+func TestCheckoutPreservationLinkMatchesOriginalIndexAndBlob(t *testing.T) {
+	r, c := checkoutFixture(t, "absent")
+	const link = ".claude/hooks"
+	const original = "../code.txt"
+	path := filepath.Join(r.Identity.Path, link)
+	fixtureWrite(t, filepath.Join(r.Identity.Path, "alternate.txt"), []byte("other tracked target"))
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(original, path); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGit(t, r.Identity.Path, "add", ".")
+	fixtureGit(t, r.Identity.Path, "commit", "-m", "accept original link bytes")
+	r.Identity.Head = fixtureGit(t, r.Identity.Path, "rev-parse", "HEAD")
+	source, err := inspectCheckout(c, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	captured, err := Capture(source.Path, source.Excluded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = checkCheckoutDisposition(r, source, captured); err != nil {
+		t.Fatal("exact original link did not pass", err)
+	}
+	if err = os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink("../alternate.txt", path); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := Capture(source.Path, source.Excluded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = checkCheckoutDisposition(r, source, changed); err == nil || !strings.Contains(err.Error(), "text differs from its original Git blob") {
+		t.Fatalf("an altered on-disk link passed the earlier source observation: %v", err)
+	}
+	fixtureGit(t, r.Identity.Path, "add", "--", link)
+	if err = checkCheckoutDisposition(r, source, captured); err == nil || !strings.Contains(err.Error(), "index entry differs from its commit") {
+		t.Fatalf("a changed index passed the original captured link: %v", err)
+	}
+}
+
 func mutateFixtureInventory(t *testing.T, r *CheckoutRequest, mutate func(*TestInventory)) {
 	t.Helper()
 	raw, err := os.ReadFile(r.Inventory.Path)

@@ -23,6 +23,39 @@ func emptyRetirementFile(t *testing.T, path string, raw []byte) MachineSettlemen
 	return MachineSettlementFile{Path: path, SHA256: hex.EncodeToString(digest[:])}
 }
 
+func TestSettledResidentRetirementRequiresAllOriginalWorkerLifetimes(t *testing.T) {
+	budget, _, lease, proof := settlementFixture(t)
+	root := proof.Binding.ProjectDir
+	contexts := map[string]string{proof.Binding.ContextID: proof.Binding.ProjectDir}
+	read := func(contexts map[string]string) ([]MachineReclamation, error) {
+		var settled []MachineReclamation
+		err := budget.machine.access(false, func(state *machineState) (bool, error) {
+			worker := state.Leases[lease.ID]
+			worker.Owner = filepath.Join(root, "generation", worker.Owner)
+			state.Leases[lease.ID] = worker
+			var err error
+			settled, err = settledResidentRows(state, root, "resident", contexts)
+			return false, err
+		})
+		return settled, err
+	}
+	if _, err := read(contexts); err == nil {
+		t.Fatal("unsettled worker released its resident")
+	}
+	if err := budget.SettleMachineSession(lease, proof); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := read(contexts); err != nil || len(settled) != 1 || settled[0].Binding != proof.Binding {
+		t.Fatal("original settlement did not cover the resident", settled, err)
+	}
+	if _, err := read(nil); err == nil {
+		t.Fatal("worker history was treated as an unused Host")
+	}
+	if _, err := read(map[string]string{proof.Binding.ContextID: filepath.Join(root, "foreign")}); err == nil {
+		t.Fatal("foreign checkout satisfied the worker settlement")
+	}
+}
+
 func emptyRetirementFixture(t *testing.T) (*Budget, PreparationRef, EmptyResidentRetirementFence, PreparationRef) {
 	t.Helper()
 	root := capacityFixtureRoot(t)

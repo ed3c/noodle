@@ -287,7 +287,7 @@ func TestActivateIsolatedArchiveCrossOwnerHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fence, err := readVerifiedArchiveRecoveryFence(ref, in)
+	fence, err := readVerifiedArchiveRecoveryFence(t.Context(), ref, in)
 	if err != nil || fence.Generation.Process.PID != input.LivePID {
 		t.Fatal("same original live generation unavailable", err)
 	}
@@ -319,7 +319,7 @@ func TestActivateIsolatedArchiveCrossOwnerHost(t *testing.T) {
 	scope := hostOperatorNativeScope{Schema: 1, Host: actor(input.LivePID), Gateway: surrogate("gateway"), Driver: surrogate("driver")}
 	plan := archiveRecoveryActivationPlan{Schema: 1, Disposition: ref, Request: fence.Scope.Request, Successor: successor, Scope: scope}
 	fresh := func() (*archiveRecoveryHostExitFence, error) {
-		result, err := readVerifiedArchiveRecoveryFence(ref, in)
+		result, err := readVerifiedArchiveRecoveryFence(t.Context(), ref, in)
 		if err != nil {
 			return nil, err
 		}

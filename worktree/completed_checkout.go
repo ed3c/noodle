@@ -49,16 +49,22 @@ func (a *App) AcquireCheckoutUse(ctx context.Context, path string) (io.Closer, e
 // CompletedCheckout is called by the quiescent original Loop after it validates
 // Main's fixed disposition. This entry never commits, merges or deletes a ref.
 func (a *App) CompletedCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, apply bool) error {
-	return a.completedCheckout(ctx, name, operation, expected, policy, apply, nil)
+	return a.completedCheckout(ctx, name, operation, expected, policy, apply, nil, false, nil)
 }
 
 // ReclaimArchiveCheckout uses the same reversible checkout protocol with the
 // original recovery disposition's stronger incarnation binding.
-func (a *App) ReclaimArchiveCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, original archive.CheckoutIdentity) error {
-	return a.completedCheckout(ctx, name, operation, expected, policy, true, &original)
+func (a *App) ReclaimArchiveCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, original archive.CheckoutIdentity, requireWorktrunk bool) error {
+	return a.completedCheckout(ctx, name, operation, expected, policy, true, &original, requireWorktrunk, nil)
 }
 
-func (a *App) completedCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, apply bool, original *archive.CheckoutIdentity) error {
+// ReclaimLegacyArchiveCheckout uses the original archive policy with the
+// successor's fixed removal tool for an already bound local recovery.
+func (a *App) ReclaimLegacyArchiveCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, original archive.CheckoutIdentity, tool archive.FileRef) error {
+	return a.completedCheckout(ctx, name, operation, expected, policy, true, &original, true, &tool)
+}
+
+func (a *App) completedCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, apply bool, original *archive.CheckoutIdentity, requireWorktrunk bool, legacyTool *archive.FileRef) error {
 	if expected.Head == "" || expected.Tree == "" || !strings.HasPrefix(expected.Branch, "refs/heads/") {
 		return fmt.Errorf("original accepted checkout candidate is unavailable")
 	}
@@ -118,6 +124,30 @@ func (a *App) completedCheckout(ctx context.Context, name, operation string, exp
 	if err != nil || identity.Head != expected.Head || identity.Ref != expected.Branch || tree != expected.Tree {
 		return fmt.Errorf("checkout differs from original accepted HEAD/tree/branch: %v", err)
 	}
+	cfg, err := archive.LoadConfig(policy.Path)
+	if err != nil {
+		return err
+	}
+	tool := cfg.Worktrunk
+	if legacyTool != nil {
+		if tool != nil {
+			return fmt.Errorf("legacy Worktrunk cannot replace the original policy pin")
+		}
+		tool = legacyTool
+	}
+	if requireWorktrunk && tool == nil {
+		return fmt.Errorf("local archive checkout removal requires the original pinned Worktrunk policy")
+	}
+	environ := a.execution().Environ()
+	preflight := func() error {
+		if tool == nil {
+			return nil
+		}
+		if legacyTool != nil {
+			return PreflightLegacyWorktrunkRemoval(ctx, *tool, a.Root, environ)
+		}
+		return PreflightWorktrunkRemoval(ctx, *tool, a.Root, environ)
+	}
 	packet, err := archive.ReadCheckoutPacket(policy, operation)
 	if err == nil {
 		if packet.Request.Identity != identity {
@@ -136,16 +166,12 @@ func (a *App) completedCheckout(ctx context.Context, name, operation string, exp
 		if err = archive.VerifyCheckoutUnreserved(request); err != nil {
 			return err
 		}
-		cfg, loadErr := archive.LoadConfig(policy.Path)
-		if loadErr != nil {
-			return loadErr
-		}
 		source, inspectErr := archive.InspectSource(cfg, custody.Physical)
 		if inspectErr != nil {
 			return inspectErr
 		}
-		if !apply {
-			return nil
+		if err = preflight(); err != nil || !apply {
+			return err
 		}
 		tree, captureErr := archive.Capture(custody.Physical, source.Excluded)
 		if captureErr != nil {
@@ -174,8 +200,8 @@ func (a *App) completedCheckout(ctx context.Context, name, operation string, exp
 			return err
 		}
 	}
-	if !apply {
-		return nil
+	if err = preflight(); err != nil || !apply {
+		return err
 	}
 	current, err := a.ReadCheckoutIdentity(custody.Physical)
 	if err != nil || current != identity {
@@ -184,9 +210,13 @@ func (a *App) completedCheckout(ctx context.Context, name, operation string, exp
 	if err = archive.BeginCheckoutRemoval(packet); err != nil {
 		return err
 	}
-	// Git's ordinary non-force entry keeps every branch. Never fall back to the
-	// old Cleanup path, force removal, branch deletion or repository-wide prune.
-	if err = a.gitRunWithDetails("worktree", "remove", "--", custody.Physical); err != nil {
+	if tool != nil {
+		err = RemoveWithWorktrunk(ctx, tool.Path, a.Root, custody.Physical, environ)
+	} else {
+		// Original unconfigured policies retain Git's ordinary non-force entry.
+		err = a.gitRunWithDetails("worktree", "remove", "--", custody.Physical)
+	}
+	if err != nil {
 		return fmt.Errorf("native checkout removal UNKNOWN; retain original attempt: %w", err)
 	}
 	return a.readRemovedCheckout(packet, true)

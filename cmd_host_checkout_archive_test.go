@@ -91,3 +91,42 @@ func TestHostCheckoutArchiveUsesPhysicalCreatorWithoutChangingEnvironment(t *tes
 		t.Fatal("Host ignored the existing original default policy", selected, err)
 	}
 }
+
+func TestHostCheckoutArchivePinsWorktrunkWithoutReplacingLegacyPolicy(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	bin := t.TempDir()
+	env := []string{"HOME=" + t.TempDir(), "PATH=" + bin}
+	if err := os.WriteFile(filepath.Join(bin, "zstd"), []byte("#!/bin/sh\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	e, err := execution.New(root, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(root, ".worktrees")
+	legacy, err := planHostCheckoutArchive(ctx, e, base)
+	if err != nil || legacy.Config.Worktrunk != nil {
+		t.Fatalf("legacy policy: %+v, %v", legacy, err)
+	}
+	tool := filepath.Join(bin, "wt")
+	if err = os.WriteFile(tool, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	tool, err = filepath.EvalSymlinks(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := archive.FileHash(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := planHostCheckoutArchive(ctx, e, base)
+	expected := archive.FileRef{Path: tool, SHA256: digest}
+	if err != nil || pinned.Config.Worktrunk == nil || *pinned.Config.Worktrunk != expected {
+		t.Fatalf("Worktrunk policy: %+v, %v", pinned, err)
+	}
+	if pinned.Path == legacy.Path || pinned.Config.StateDir != legacy.Config.StateDir {
+		t.Fatalf("policy location lost the original archive owner: %+v", pinned)
+	}
+}

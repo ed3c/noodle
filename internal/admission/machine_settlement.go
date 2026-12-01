@@ -32,6 +32,9 @@ type MachineSettlementFile struct {
 	SHA256 string `json:"sha256"`
 }
 
+// The failed-review owner retires the VM and retains the original checkout.
+const retainedFailedReviewCheckout = "retained_failed_review"
+
 // The original cleanup actor supplies its source-bound reclamation and runtime
 // reader result. A completed worker, removed checkout or native ACK alone cannot
 // produce this proof.
@@ -82,6 +85,17 @@ func validateMachineReclamation(proof MachineReclamation) error {
 			return errors.New("rejected review requires original OpenShell session settlement")
 		}
 		required = []string{"canonical_snapshot", "rejected_review_events", "rejected_review_release", "native_custody"}
+	} else if proof.CheckoutOperation == retainedFailedReviewCheckout {
+		if proof.Binding.Runtime != "openshell" {
+			return errors.New("rejected review requires original OpenShell session settlement")
+		}
+		required = []string{"failed_review_disposition", "canonical_snapshot", "rejected_review_events", "rejected_candidate", "successor_candidate", "successor_acceptance", "native_custody"}
+		if _, transferred := proof.Sources["transfer_executor"]; transferred {
+			required = append(required, "transfer_executor")
+		}
+		if len(proof.Sources) != len(required) {
+			return errors.New("original retained failed-review settlement source roles differ")
+		}
 	} else if _, recovered := proof.Sources["archive_recovery_disposition"]; recovered {
 		if proof.Binding.Runtime != "openshell" {
 			return errors.New("archive recovery requires original OpenShell session settlement")
@@ -512,6 +526,9 @@ func (b *Budget) verifyMachineSettlementSource(state *machineState, lease machin
 func (b *Budget) SettleMachineSession(original MachineSessionLease, proof MachineReclamation) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if proof.CheckoutOperation == retainedFailedReviewCheckout {
+		return errors.New("original retained failed-review settlement belongs to the failed-review owner")
+	}
 	if b.machine == nil || original.Binding == nil || original.Owner != b.machine.owner || *original.Binding != proof.Binding {
 		return errors.New("original machine settlement owner or binding differs")
 	}
@@ -550,6 +567,9 @@ func (b *Budget) SettleMachineSession(original MachineSessionLease, proof Machin
 		if lease.Settlement != nil {
 			if lease.Settlement.CheckoutOperation == RetainedRejectedReviewCheckout {
 				return false, errors.New("original machine lease was settled for retained rejected review")
+			}
+			if lease.Settlement.CheckoutOperation == retainedFailedReviewCheckout {
+				return false, errors.New("original machine lease was settled by the failed-review owner")
 			}
 			return false, nil
 		}

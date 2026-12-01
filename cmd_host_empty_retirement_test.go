@@ -1,12 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,11 @@ import (
 func emptyRetirementControllerFixture(t *testing.T, fault string) (string, string, *admission.Budget, *noodleHost, emptyHostRetirementNative) {
 	t.Helper()
 	root, goal, template, binary := goalHostFixture(t)
+	return emptyRetirementControllerFixtureAt(t, fault, root, goal, template, binary)
+}
+
+func emptyRetirementControllerFixtureAt(t *testing.T, fault, root, goal, template, binary string) (string, string, *admission.Budget, *noodleHost, emptyHostRetirementNative) {
+	t.Helper()
 	isolatedGoalTemplatePath(t, root)
 	owner := filepath.Join(root, "owner")
 	id := strings.Repeat("b", 32)
@@ -153,40 +159,300 @@ func TestEmptyHostRetirementOriginalActorWitnessReturnsSameRow(t *testing.T) {
 	}
 }
 
-func TestEmptyHostRetirementBindsExpectedInstance(t *testing.T) {
-	owner, goal, budget, host, native := emptyRetirementControllerFixture(t, "none")
-	ctx := context.Background()
-	native.expectedInstance = host.instanceID
-	result, err := retireEmptyGoalHost(ctx, owner, goal, false, native)
-	if err != nil || result["status"] != "empty_actor_observed" || result["host_instance_id"] != host.instanceID {
-		t.Fatal("original instance unavailable", result, err)
+func TestPinnedEmptyHostRetirementFencesOnlyItsOriginalUnusedGeneration(t *testing.T) {
+	owner, goal, budget, h, native := emptyRetirementControllerFixture(t, "none")
+	root := h.controlRoot()
+	goalRef, err := loopruntime.ReadSessionReadbackFile(goal, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	next, _ := result["next"].(map[string]any)
-	argv, _ := next["argv"].([]string)
-	if want := []string{os.Args[0], "host", "retire-empty", "--goal-file", goal, "--apply", "--expected-host-instance", host.instanceID}; !slices.Equal(argv, want) {
-		t.Fatal("original continuation lost its generation", argv)
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary, err = filepath.EvalSymlinks(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := readHostPool(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpinned, err := retireEmptyGoalHost(t.Context(), owner, goal, false, native)
+	legacy := []string{os.Args[0], "host", "retire-empty", "--goal-file", goal, "--apply"}
+	if err != nil || unpinned["status"] != "empty_actor_observed" ||
+		!reflect.DeepEqual(unpinned["next"].(map[string]any)["argv"], legacy) {
+		t.Fatalf("original unpinned offer changed: %+v %v", unpinned, err)
+	}
+	native.pinnedCLI, native.expectedInstance = true, h.instanceID
+	offer, err := retireEmptyGoalHost(t.Context(), owner, goal, false, native)
+	argv := []string{binary, "host", "retire-empty", "--goal-file", goal, "--expected-host-instance", h.instanceID, "--apply"}
+	next := map[string]any{"owner": "Noodle.Host", "operation": "empty_host_retirement", "argv": argv}
+	if err != nil || offer["status"] != "empty_actor_observed" || offer["goal"] != goalRef ||
+		offer["host_instance_id"] != h.instanceID || offer["host_root"] != root || !reflect.DeepEqual(offer["next"], next) {
+		t.Fatalf("pinned offer did not bind the original generation: %+v %v", offer, err)
+	}
+	for _, variant := range []struct {
+		name, reason string
+		bound        bool
+	}{
+		{name: "replacement"},
+		{name: "owner", reason: "other generations, requests or version queue"},
+		{name: "invalid pin", reason: "original Host instance is invalid"},
+		{name: "missing resident preparation", reason: "original resident preparation is missing", bound: true},
+		{name: "foreign resident identity", reason: "original empty resident identity is missing, foreign or protected"},
+		{name: "control checkout", reason: "original empty Host has control or custody evidence", bound: true},
+	} {
+		t.Run(variant.name, func(t *testing.T) {
+			if err := updateHostPool(root, func(pool *hostPool) error {
+				switch variant.name {
+				case "replacement":
+					replacement := pool.Generations[h.instanceID]
+					replacement.ID = strings.Repeat("c", 32)
+					replacement.Directory = filepath.Join(root, "g", replacement.ID)
+					replacement.Process.SessionID = replacement.ID
+					delete(pool.Generations, h.instanceID)
+					pool.Generations[replacement.ID], pool.Active = replacement, replacement.ID
+				case "owner":
+					pool.Owners = map[string]hostTaskOwner{strings.Repeat("d", 32): {State: "terminal"}}
+				case "missing resident preparation":
+					generation := pool.Generations[h.instanceID]
+					generation.Preparation = nil
+					pool.Generations[h.instanceID] = generation
+				case "foreign resident identity":
+					generation := pool.Generations[h.instanceID]
+					generation.SHA = strings.Repeat("e", 64)
+					pool.Generations[h.instanceID] = generation
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if variant.name == "control checkout" {
+				control := filepath.Join(root, "controls", "original-checkout")
+				if err := os.MkdirAll(control, 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					if err := os.Remove(control); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			defer func() {
+				if err := updateHostPool(root, func(pool *hostPool) error { *pool = before; return nil }); err != nil {
+					t.Error(err)
+				}
+			}()
+			observe := native
+			if variant.name == "invalid pin" {
+				observe.expectedInstance = "unknown"
+			}
+			observe.rpc = func(context.Context, string, hostRequest) (json.RawMessage, error) {
+				t.Error("foreign or nonempty Host received an RPC")
+				return nil, errors.New("unexpected RPC")
+			}
+			for _, apply := range []bool{false, true} {
+				refused, err := retireEmptyGoalHost(t.Context(), owner, goal, apply, observe)
+				if err == nil || refused["status"] != "refused" || refused["next"] != nil ||
+					len(refused["effects"].([]string)) != 0 || !strings.Contains(err.Error(), variant.reason) ||
+					budget.Snapshot().MachineCapacity.Leases != 1 {
+					t.Fatalf("apply=%v did not preserve the original refusal: %+v %v", apply, refused, err)
+				}
+				if want := variant.name == "missing resident preparation"; errors.Is(err, errOriginalResidentPreparationMissing) != want {
+					t.Fatalf("apply=%v missing preparation was misclassified: %v", apply, err)
+				}
+				if !apply && variant.bound {
+					if refused["host_instance_id"] != h.instanceID || refused["host_pid"] != os.Getpid() {
+						t.Fatalf("refusal lost verified original binding: %+v", refused)
+					}
+				} else if refused["host_instance_id"] != nil || refused["host_pid"] != nil {
+					t.Fatalf("refusal claimed an unverified binding: %+v", refused)
+				}
+			}
+			for _, name := range []string{"empty-retirement.json", "empty-retirement-intent.json"} {
+				if _, err := os.Stat(filepath.Join(root, name)); !os.IsNotExist(err) {
+					t.Fatalf("foreign or nonempty Host received %s: %v", name, err)
+				}
+			}
+		})
 	}
 
-	foreign := native
-	foreign.expectedInstance = strings.Repeat("c", 32)
-	foreign.rpc = func(context.Context, string, hostRequest) (json.RawMessage, error) {
-		t.Fatal("foreign generation received a native request")
-		return nil, nil
+	result, err := retireEmptyGoalHost(t.Context(), owner, goal, true, native)
+	if err != nil || result["status"] != "retired" || result["lease_returned"] != true || result["process_group_absent"] != true ||
+		result["next"] != nil || budget.Snapshot().MachineCapacity.Leases != 0 {
+		t.Fatalf("original pinned retirement did not return its own resources: %+v %v", result, err)
 	}
-	result, err = retireEmptyGoalHost(ctx, owner, goal, true, foreign)
-	if err == nil || !strings.Contains(err.Error(), "generation changed") || result["status"] != "refused" {
-		t.Fatal("foreign generation was not refused", result, err)
+	for _, apply := range []bool{false, true} {
+		known, err := retireEmptyGoalHost(t.Context(), owner, goal, apply, native)
+		if err != nil || known["status"] != "retired" || known["lease_returned"] != true || known["process_group_absent"] != true ||
+			known["resident_exit"] != result["resident_exit"] || known["next"] != nil || len(known["effects"].([]string)) != 0 {
+			t.Fatalf("apply=%v did not read fresh proof without replay: %+v %v", apply, known, err)
+		}
+		if _, estimated := known["runtime_disk_bytes"]; estimated {
+			t.Fatal("empty retirement fabricated disk reclamation")
+		}
 	}
-	if _, err = os.Stat(filepath.Join(host.controlRoot(), "empty-retirement.json")); !os.IsNotExist(err) || budget.Snapshot().MachineCapacity.Leases != 1 {
-		t.Fatal("foreign request changed the original journal or resident lease", err)
+	native.absent = func(procx.ProcessRecord) (bool, error) { return false, nil }
+	if known, err := retireEmptyGoalHost(t.Context(), owner, goal, false, native); err == nil || known["status"] == "retired" {
+		t.Fatalf("saved journal alone proved current original process absence: %+v %v", known, err)
 	}
-	result, err = retireEmptyGoalHost(ctx, owner, goal, true, native)
-	if err != nil || result["status"] != "retired" || result["host_instance_id"] != host.instanceID {
-		t.Fatal("matching generation could not retire", result, err)
+}
+
+func replaceEmptyRetirementFixtureGoal(t *testing.T, owner, goalFile, originalRoot string) (string, []byte) {
+	t.Helper()
+	goal, err := loopruntime.ReadSessionReadbackFile(goalFile, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	result, err = retireEmptyGoalHost(ctx, owner, goal, false, native)
-	if err != nil || result["status"] != "retired" || result["host_instance_id"] != host.instanceID {
-		t.Fatal("original native retirement proof lost its generation", result, err)
+	path := goalSelectionPath(owner, goal)
+	var original map[string]json.RawMessage
+	if _, err = loopruntime.ReadSessionReadbackFile(path, &original); err != nil {
+		t.Fatal(err)
+	}
+	original["frozen_extension"] = json.RawMessage(`{"evidence":"original"}`)
+	successorRoot := filepath.Join(owner, "h", "successor")
+	if successorRoot == originalRoot {
+		t.Fatal("fixture replacement reused original root")
+	}
+	if err = os.MkdirAll(successorRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	operationFile := filepath.Join(owner, "successor-operation")
+	if err = os.WriteFile(operationFile, []byte("another original operation"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	operation, err := loopruntime.ReadSessionReadbackFile(operationFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance := strings.Repeat("d", 32)
+	if err = updateHostPool(successorRoot, func(pool *hostPool) error {
+		pool.Generations[instance] = hostGeneration{ID: instance, Directory: filepath.Join(successorRoot, "g", instance)}
+		pool.Active = instance
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := json.Marshal(map[string]any{"schema": 2, "goal": goal, "phase": "ready",
+		"operation": operation, "host_root": successorRoot, "frozen_extension": "successor",
+		"previous": []map[string]json.RawMessage{original}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, state, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path, state
+}
+
+func TestPinnedHistoricalEmptyHostRetirementPreservesSuccessor(t *testing.T) {
+	owner, goal, budget, h, native := emptyRetirementControllerFixture(t, "none")
+	path, before := replaceEmptyRetirementFixtureGoal(t, owner, goal, h.controlRoot())
+	native.pinnedCLI, native.expectedInstance = true, h.instanceID
+	read := func(apply bool) map[string]any {
+		t.Helper()
+		result, err := retireEmptyGoalHost(t.Context(), owner, goal, apply, native)
+		if err != nil || result["host_root"] != h.controlRoot() || result["host_instance_id"] != h.instanceID {
+			t.Fatalf("historical Goal did not retain the exact original Host: %+v %v", result, err)
+		}
+		return result
+	}
+	plan := read(false)
+	if plan["status"] != "empty_actor_observed" || plan["next"] == nil {
+		t.Fatalf("original idle historical Host did not offer its exact continuation: %+v", plan)
+	}
+	completedNative := native
+	completedNative.pinnedCLI = false
+	completed, err := retireCompletedGoalHost(t.Context(), owner, goal, h.instanceID, h.binaryPath, true, completedNative)
+	if err == nil || !strings.Contains(err.Error(), "no completed worker history") || completed["next"] != nil {
+		t.Fatalf("completed Host retirement accepted an empty history: %+v %v", completed, err)
+	}
+	if err = updateHostPool(h.controlRoot(), func(pool *hostPool) error {
+		pool.Owners[strings.Repeat("e", 32)] = hostTaskOwner{State: "admitting"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if busy, err := retireEmptyGoalHost(t.Context(), owner, goal, true, native); err == nil || busy["next"] != nil ||
+		budget.Snapshot().MachineCapacity.Leases != 1 {
+		t.Fatalf("empty retirement admitted a historical owner with work: %+v %v", busy, err)
+	}
+	if busy, err := retireCompletedGoalHost(t.Context(), owner, goal, h.instanceID, h.binaryPath, true, completedNative); err == nil ||
+		!strings.Contains(err.Error(), "unresolved or foreign execution") || busy["next"] != nil {
+		t.Fatalf("completed retirement admitted a historical owner with work: %+v %v", busy, err)
+	}
+	if err = updateHostPool(h.controlRoot(), func(pool *hostPool) error {
+		delete(pool.Owners, strings.Repeat("e", 32))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result := read(true)
+	if result["status"] != "retired" || result["lease_returned"] != true || result["process_group_absent"] != true ||
+		budget.Snapshot().MachineCapacity.Leases != 0 || read(false)["status"] != "retired" {
+		t.Fatalf("historical Host did not close its original Actor and lease: %+v", result)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := func(raw []byte, expectedPhase string) map[string]json.RawMessage {
+		t.Helper()
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		var previous []map[string]json.RawMessage
+		if err := json.Unmarshal(fields["previous"], &previous); err != nil || len(previous) != 1 {
+			t.Fatalf("unexpected Goal history: %s %v", fields["previous"], err)
+		}
+		if phase := string(previous[0]["phase"]); phase != expectedPhase {
+			t.Fatalf("unexpected original phase: %s", phase)
+		}
+		delete(previous[0], "phase")
+		fields["previous"], _ = json.Marshal(previous)
+		return fields
+	}
+	if !reflect.DeepEqual(selection(before, `"ready"`), selection(after, `"retired"`)) {
+		t.Fatalf("historical retirement changed more than the original phase: %s", after)
+	}
+}
+
+func TestPinnedEmptyHostPendingEffectOnlyReturnsReadback(t *testing.T) {
+	owner, goal, budget, h, native := emptyRetirementControllerFixture(t, "missing-witness")
+	replaceEmptyRetirementFixtureGoal(t, owner, goal, h.controlRoot())
+	native.pinnedCLI, native.expectedInstance = true, h.instanceID
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	pending, err := retireEmptyGoalHost(ctx, owner, goal, true, native)
+	if err == nil || pending["status"] != "unknown" || budget.Snapshot().MachineCapacity.Leases != 1 {
+		t.Fatalf("unknown original effect returned capacity: %+v %v", pending, err)
+	}
+	next := pending["next"].(map[string]any)
+	args := next["argv"].([]string)
+	if next["operation"] != "empty_host_retirement_readback" ||
+		!reflect.DeepEqual(args[1:], []string{
+			"host", "retire-empty", "--goal-file", goal, "--expected-host-instance", h.instanceID,
+		}) {
+		t.Fatalf("unknown effect returned an unsafe next: %+v", next)
+	}
+	for _, apply := range []bool{false, true} {
+		pending, err = retireEmptyGoalHost(t.Context(), owner, goal, apply, native)
+		if err != nil || pending["status"] != "fenced" || !reflect.DeepEqual(pending["next"], next) ||
+			len(pending["effects"].([]string)) != 0 || budget.Snapshot().MachineCapacity.Leases != 1 {
+			t.Fatalf("apply=%v did not preserve the original unknown retirement: %+v %v", apply, pending, err)
+		}
+	}
+}
+
+func TestRetireEmptyRejectsAnExplicitEmptyHostInstance(t *testing.T) {
+	cmd := newHostEmptyRetirementCmd()
+	cmd.SetArgs([]string{"--goal-file", "/unused", "--expected-host-instance=", "--apply"})
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetErr(&bytes.Buffer{})
+	if err := cmd.Execute(); err == nil || err.Error() != "original Host instance is missing" {
+		t.Fatalf("explicit empty pin became an unpinned call: %v", err)
 	}
 }
 

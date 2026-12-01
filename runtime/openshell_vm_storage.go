@@ -130,3 +130,39 @@ func (storage openShellVMStorage) sandboxPresent(sandboxID string) (bool, error)
 	}
 	return true, storage.verify()
 }
+
+// VerifyRetiredGoalVMStorage binds the generated VM directory and local
+// gateway working directory to the already materialized, original Goal.
+func VerifyRetiredGoalVMStorage(hostRoot string, profile, template SessionReadbackFileRef) error {
+	receipt, err := ReadGoalOpenShellProfile(hostRoot)
+	if err != nil {
+		return err
+	}
+	if receipt.Profile != profile || receipt.Template != template {
+		return fmt.Errorf("original retired OpenShell profile changed")
+	}
+	loaded, err := LoadOpenShellProfile(profile.Path)
+	if err != nil {
+		return err
+	}
+	config := loaded.Gateway.Binding.ConfigSource
+	dir := filepath.Join(hostRoot, "openshell")
+	if loaded.Gateway.ComputeDriver != "vm" || loaded.Gateway.Resident.Directory != dir || filepath.Dir(config) != dir {
+		return fmt.Errorf("original retired OpenShell runtime is not exclusively Goal-owned")
+	}
+	ref, err := ReadSessionReadbackFile(config, nil)
+	if err != nil {
+		return err
+	}
+	if ref.SHA256 != receipt.Files[filepath.Base(config)] {
+		return fmt.Errorf("original retired VM configuration changed")
+	}
+	root, err := readOpenShellVMRoot(ref)
+	if err != nil {
+		return err
+	}
+	if root != filepath.Join(dir, "vm") {
+		return fmt.Errorf("original retired VM state directory differs")
+	}
+	return nil
+}

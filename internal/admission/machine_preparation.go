@@ -199,6 +199,9 @@ func (b *Budget) BindPreparation(ref PreparationRef, contextID, orderID, runtime
 		if !exists || lease.Preparation == nil || lease.Preparation.SHA256 != ref.SHA256 || lease.Preparation.Source.Purpose != "task-preparation" || !lease.EffectsPossible || lease.Settlement != nil {
 			return false, errors.New("original task preparation missing or unresolved")
 		}
+		if err := refuseRetiringTaskPreparation(lease.Preparation.Source); err != nil {
+			return false, err
+		}
 		if err := refuseManagedSwitchSource(state, lease.Preparation.Source); err != nil {
 			return false, err
 		}
@@ -378,6 +381,9 @@ func (b *Budget) preparationRead(source PreparationSource, claim ResourceClaim) 
 		if err := refuseRetiredPreparationHost(state, source); err != nil {
 			return false, err
 		}
+		if err := refuseRetiringTaskPreparation(source); err != nil {
+			return false, err
+		}
 		for id, lease := range state.Leases {
 			if lease.Preparation == nil || lease.Preparation.SHA256 != bound.SHA256 {
 				continue
@@ -406,6 +412,9 @@ func (b *Budget) reservePreparation(source PreparationSource, claim ResourceClai
 	}
 	err = b.machine.access(false, func(state *machineState) (bool, error) {
 		if err := refuseRetiredPreparationHost(state, source); err != nil {
+			return false, err
+		}
+		if err := refuseRetiringTaskPreparation(source); err != nil {
 			return false, err
 		}
 		for id, lease := range state.Leases {
@@ -457,6 +466,9 @@ func (b *Budget) StartPreparationEffects(ref PreparationRef) error {
 			return false, errors.New("original machine preparation effect owner differs")
 		}
 		if err := refuseManagedSwitchSource(state, lease.Preparation.Source); err != nil {
+			return false, err
+		}
+		if err := refuseRetiringTaskPreparation(lease.Preparation.Source); err != nil {
 			return false, err
 		}
 		for _, old := range state.Leases {

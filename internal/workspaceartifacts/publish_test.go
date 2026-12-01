@@ -34,6 +34,34 @@ func appliedForPublication(t *testing.T, root, base string) (*Baseline, *Result)
 	return b, result
 }
 
+func TestPublishLocalTaskUsesOnlyTheAdmittedWorkerBranch(t *testing.T) {
+	for _, branch := range []string{"owned-worker", "foreign-worker"} {
+		t.Run(branch, func(t *testing.T) {
+			root, base := publicationFixture(t)
+			integration := strings.TrimSpace(string(testGit(t, root, "symbolic-ref", "--short", "HEAD")))
+			testGit(t, root, "switch", "-c", branch)
+			baseline, result := appliedForPublication(t, root, base)
+			scope := &LocalTaskScope{IntegrationBranch: integration, CommitRef: "refs/heads/owned-worker", WritePaths: []string{"file.txt"}}
+			head, err := PublishLocalTask(context.Background(), root, baseline, result, "Record native worker output", scope, "")
+			if branch == "foreign-worker" {
+				if err == nil || head != "" || strings.TrimSpace(string(testGit(t, root, "rev-parse", "HEAD"))) != baseline.Head {
+					t.Fatalf("foreign branch mutated: %s, %v", head, err)
+				}
+				return
+			}
+			if err != nil || head == baseline.Head || strings.TrimSpace(string(testGit(t, root, "rev-parse", scope.CommitRef))) != head {
+				t.Fatalf("admitted branch lacks the published commit: %s, %v", head, err)
+			}
+			if actual := strings.TrimSpace(string(testGit(t, root, "rev-parse", "refs/heads/"+integration))); actual != baseline.Head {
+				t.Fatalf("integration ref changed: %s", actual)
+			}
+			if err := VerifyRetainedPublication(context.Background(), root, baseline, result, head); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestRequireCleanIncludesUntrackedAndPreservesIgnoredPrivateFiles(t *testing.T) {
 	root, _ := publicationFixture(t)
 	put(t, root, ".env", []byte("private"), 0600)

@@ -13,18 +13,39 @@ import (
 	"time"
 
 	"github.com/poteto/noodle/loop"
+	"github.com/poteto/noodle/worktree/archive"
 	"github.com/spf13/cobra"
 )
 
 func newHostCleanupCmd(app *App) *cobra.Command {
-	var requestFile, instanceID string
-	var apply, settleArchived bool
+	var requestFile, instanceID, tool, digest string
+	var apply, repairCheckout, settleArchived bool
 	cmd := &cobra.Command{Use: "cleanup", Short: "Inspect or release completed contexts through their original Host", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		if settleArchived {
+			if repairCheckout || requestFile == "" || instanceID == "" || tool != "" || digest != "" {
+				return errors.New("archived checkout settlement requires only the original request and Host instance")
+			}
+			return runArchivedCheckoutRetirement(cmd, app.projectDir, requestFile, instanceID, apply)
+		}
+		if repairCheckout {
+			if requestFile == "" || instanceID == "" || !filepath.IsAbs(tool) || len(digest) != 64 {
+				return errors.New("completed checkout repair requires the original request, instance and Worktrunk FileRef")
+			}
+			output, err := repairLegacyCompletedCheckout(cmd.Context(), app.projectDir, requestFile, instanceID,
+				archive.FileRef{Path: tool, SHA256: digest}, apply)
+			if err != nil {
+				output["error"] = err.Error()
+			}
+			if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(output); encodeErr != nil {
+				return encodeErr
+			}
+			return err
+		}
+		if tool != "" || digest != "" {
+			return errors.New("Worktrunk FileRef is only used for an explicit completed checkout repair")
+		}
 		if apply && instanceID == "" {
 			return errors.New("cleanup apply requires the instance-id from inspect")
-		}
-		if settleArchived {
-			return runArchivedCheckoutRetirement(cmd, app.projectDir, requestFile, instanceID, apply)
 		}
 		if requestFile != "" {
 			result := callHost(cmd.Context(), hostRequest{Operation: "cleanup", ProjectDir: app.projectDir, RequestFile: requestFile, Apply: apply, InstanceID: instanceID})
@@ -76,7 +97,10 @@ func newHostCleanupCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&instanceID, "instance-id", "", "Original Host instance from cleanup inspection")
 	cmd.Flags().StringVar(&requestFile, "request-file", "", "Limit cleanup to the original native request")
 	cmd.Flags().BoolVar(&apply, "apply", false, "Release eligible completed contexts after fresh native checks")
+	cmd.Flags().BoolVar(&repairCheckout, "repair-completed-checkout", false, "Reclaim one original completed checkout under its paused legacy owner")
 	cmd.Flags().BoolVar(&settleArchived, "settle-legacy-completed", false, "Settle a verified archived OpenShell checkout through its original Host")
+	cmd.Flags().StringVar(&tool, "worktrunk", "", "Exact Worktrunk executable for a legacy completed checkout")
+	cmd.Flags().StringVar(&digest, "worktrunk-sha256", "", "Expected digest of the legacy checkout removal executable")
 	return cmd
 }
 
@@ -84,15 +108,24 @@ func boundCleanupResult(result hostResponse, requestFile string, apply bool) (an
 	if result.Status != "eligible" || apply {
 		return result, nil
 	}
-	path, err := filepath.Abs(requestFile)
+	next, err := boundCleanupNext(result, requestFile)
 	if err != nil {
 		return nil, err
 	}
-	next := map[string]any{"owner": "noodle.swap-manager", "operation": "cleanup", "argv": []string{result.BinaryPath, "--project-dir", result.ProjectDir, "host", "cleanup", "--request-file", path, "--apply", "--instance-id", result.HostInstanceID}}
 	return struct {
 		hostResponse
 		Next map[string]any `json:"next"`
 	}{result, next}, nil
+}
+
+func boundCleanupNext(result hostResponse, requestFile string) (map[string]any, error) {
+	path, err := filepath.Abs(requestFile)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"owner": "noodle.swap-manager", "operation": "cleanup", "argv": []string{result.BinaryPath,
+		"--project-dir", result.ProjectDir, "host", "cleanup", "--request-file", path, "--apply", "--instance-id",
+		result.HostInstanceID}}, nil
 }
 
 func (h *noodleHost) cleanupAutomaticContexts(ctx context.Context) {

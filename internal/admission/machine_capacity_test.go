@@ -47,6 +47,22 @@ func TestMachineCapacityNativeDiskAndFileIdentity(t *testing.T) {
 	if err = capacityFileIdentity(path, false); err == nil { t.Fatal("native file identity accepted hardlink") }
 }
 
+func TestMachineCapacityPathReportsTheRefusedOperand(t *testing.T) {
+	root := capacityFixtureRoot(t)
+	if err := canonicalCapacityPath(root); err != nil { t.Fatal(err) }
+	missing := filepath.Join(root, "missing")
+	err := canonicalCapacityPath(missing)
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("missing native path did not retain its identity and cause: %v", err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(root, alias); err != nil { t.Fatal(err) }
+	err = canonicalCapacityPath(alias)
+	if err == nil || !strings.Contains(err.Error(), alias) || !strings.Contains(err.Error(), root) {
+		t.Fatalf("alias did not retain its operand and resolved identity: %v", err)
+	}
+}
+
 func TestMachineCapacityDarwinPlatformUUIDObservation(t *testing.T) {
 	const id = "12345678-9ABC-5DEF-8123-123456789ABC"
 	property := `"IOPlatformUUID" = "` + id + `"`

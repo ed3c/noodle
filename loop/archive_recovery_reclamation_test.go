@@ -505,3 +505,167 @@ func TestArchiveRecoveryRestartPreservesOnlyTheExactArchivedAttempt(t *testing.T
 		t.Fatal("restart did not preserve only the owned original attempt and leave ordinary recovery intact")
 	}
 }
+
+func TestArchiveRecoveryLocalBranchGracefulCleanupRequiresSealedOriginalLease(t *testing.T) {
+	l, cook, _, _ := openShellLocalTaskFixture(t, "codex")
+	localTaskRealWorktree(t, l)
+	l.deps.CleanupCompleted = true
+	l.state = StatePaused
+	dir, err := canonicalDirectory(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project, err := canonicalDirectory(l.projectDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := bindCompletedResourceFixture(t, l, cook, filepath.Join(dir, "machine"),
+		filepath.Join(dir, "quota"), "original-archive-owner", "openshell", 1)
+	leases, err := budget.MachineSessionLeases(l.deps.AdmissionContext, project)
+	if err != nil || len(leases) != 1 {
+		t.Fatal(leases, err)
+	}
+	lease := leases[0]
+	stage := l.canonical.Orders[cook.orderID].Stages[0]
+	attempt := stage.Attempts[len(stage.Attempts)-1]
+	identity := archive.CheckoutIdentity{Path: lease.Binding.WorktreePath, Ref: "refs/heads/" + attempt.WorktreeName,
+		Head: strings.Repeat("a", 40)}
+	session := filepath.Join(l.runtimeDir, "sessions", lease.Binding.SessionID)
+	write := func(path string, value any) loopruntime.SessionReadbackFileRef {
+		t.Helper()
+		recoveryWriteJSON(t, path, value)
+		ref, err := loopruntime.ReadSessionReadbackFile(path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ref
+	}
+	_, ack, _ := l.controlPaths()
+	if err := appendAcks(ack, []ControlAck{{ID: "retire-original-pause", Action: "pause", Status: "ok", DispatchState: StatePaused}}); err != nil {
+		t.Fatal(err)
+	}
+	paused, err := loopruntime.ReadSessionReadbackFile(ack, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := write(filepath.Join(dir, "stop.json"), "bound native Stop")
+	accepted := write(filepath.Join(dir, "accepted-local.json"), map[string]string{"kind": loopruntime.ArchiveRecoveryLocalBranchProofKind})
+	cfg := archive.Config{Roots: []string{project}, ArchiveRoot: filepath.Join(dir, "archive"),
+		BlobRoot: filepath.Join(dir, "blobs"), StateDir: filepath.Join(dir, "state"),
+		Codec: filepath.Join(dir, "zstd"), MaxItems: 1, ItemTimeoutSeconds: 30,
+		Worktrunk: &archive.FileRef{Path: filepath.Join(dir, "original-wt"), SHA256: strings.Repeat("b", 64)}}
+	for _, target := range []string{cfg.ArchiveRoot, cfg.BlobRoot, cfg.StateDir} {
+		if err = os.Mkdir(target, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	policy := write(filepath.Join(dir, "policy.json"), cfg)
+	pinned := archive.FileRef(policy)
+	l.deps.CheckoutArchivePolicy = &pinned
+	path := filepath.Join(session, "archive-recovery-cleanup-disposition.json")
+	selection := map[string]any{
+		"schema": 1, "kind": "archive_recovery_cleanup_disposition", "original_return": "UNKNOWN",
+		"lease": lease, "checkout": identity, "landing_proof": accepted, "stop": stop,
+		"hold":              loopruntime.ArchiveRecoveryDispatchHold{Acknowledgements: paused, PauseCommandID: "retire-original-pause"},
+		"native_attempt_id": "native-original", "sandbox_id": "vm-original",
+	}
+	foreignLease := lease
+	foreignBinding := *lease.Binding
+	foreignBinding.AttemptID = "another-attempt"
+	foreignLease.Binding = &foreignBinding
+	selection["lease"] = foreignLease
+	write(path, selection)
+	if _, err := l.archiveRecoveryShutdownCandidate(); !errors.Is(err, ErrReleaseBusy) {
+		t.Fatalf("another attempt inherited original shutdown scope: %v", err)
+	}
+	selection["lease"] = lease
+	disposition := write(path, selection)
+	if captured, err := l.archiveRecoveryShutdownCandidate(); err != nil || captured != disposition {
+		t.Fatalf("exact paused attempt was not retained: %+v %v", captured, err)
+	}
+	fact := admission.MachineReclamation{Binding: *lease.Binding, CheckoutOperation: "archive-recovery-checkout/" + disposition.SHA256,
+		RuntimeState: loopruntime.CleanupSessionRetired, NativeAttemptID: "native-original", SandboxID: "vm-original",
+		NativeDeletionOutcome: "DELETION_OUTCOME_COMPLETED", Sources: map[string]admission.MachineSettlementFile{
+			"archive_recovery_disposition":  admission.MachineSettlementFile(disposition),
+			"archive_recovery_landing":      admission.MachineSettlementFile(accepted),
+			"archive_recovery_stop":         admission.MachineSettlementFile(stop),
+			"native_custody":                admission.MachineSettlementFile(write(filepath.Join(dir, "custody.json"), "verified disk absence")),
+			"checkout_packet":               admission.MachineSettlementFile(write(filepath.Join(dir, "packet.json"), "verified archive packet")),
+			"checkout_removal":              admission.MachineSettlementFile(write(filepath.Join(dir, "removal.json"), "verified Worktrunk removal")),
+			"checkout_verification_release": admission.MachineSettlementFile(write(filepath.Join(dir, "restore.json"), "verified restoration release")),
+		}}
+	if err = prepareArchiveRecoveryReclamation(disposition, lease, &fact); err != nil {
+		t.Fatal(err)
+	}
+	if err = l.cleanupAutomatic(); !errors.Is(err, ErrReleaseBusy) {
+		t.Fatalf("a prepared receipt cannot exit before machine settlement: %v", err)
+	}
+	if err = budget.SettleMachineSession(lease, fact); err != nil {
+		t.Fatal(err)
+	}
+	pending := filepath.Join(l.runtimeDir, "orders-next.json")
+	write(pending, "in-flight input")
+	if err = l.cleanupAutomatic(); !errors.Is(err, ErrReleaseBusy) {
+		t.Fatalf("original pause with pending input cannot exit: %v", err)
+	}
+	if err = os.Remove(pending); err != nil {
+		t.Fatal(err)
+	}
+	before, err := json.Marshal(l.canonical.Orders[cook.orderID])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- l.runArchiveRecoveryShutdown(ctx, disposition, nil) }()
+	select {
+	case err = <-done:
+		if err != nil || l.TerminalCause() != TerminalAutoCompleted {
+			t.Fatalf("original actor did not complete normally: %v %s", err, l.TerminalCause())
+		}
+	case <-ctx.Done():
+		t.Fatal("draining actor did not exit after already sealed original settlement")
+	}
+	after, err := json.Marshal(l.canonical.Orders[cook.orderID])
+	if err != nil || string(before) != string(after) {
+		t.Fatalf("graceful resource exit changed original worker history: %v", err)
+	}
+}
+
+func TestArchiveRecoveryShutdownUsesOnlyCapturedReclaim(t *testing.T) {
+	l := &Loop{runtimeDir: t.TempDir(), releaseRequests: make(chan releaseRequest), runDone: make(chan struct{})}
+	disposition := loopruntime.SessionReadbackFileRef{Path: filepath.Join(l.runtimeDir, "original-disposition.json"),
+		SHA256: strings.Repeat("a", 64)}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- l.runArchiveRecoveryShutdown(ctx, disposition, nil) }()
+	if err := l.CleanupAutomatic(ctx); !errors.Is(err, ErrReleaseBusy) {
+		t.Fatalf("draining actor accepted an ordinary release: %v", err)
+	}
+	foreign := disposition
+	foreign.SHA256 = "foreign-attempt"
+	scope := ArchiveRecoveryReclamation{Disposition: foreign, LocalBranch: true}
+	if result, err := l.ReclaimArchiveRecovery(ctx, scope); !errors.Is(err, ErrReleaseBusy) || result.Reclamation != nil {
+		t.Fatalf("draining actor accepted a different disposition: %+v %v", result, err)
+	}
+	scope.Disposition = disposition
+	result, err := l.ReclaimArchiveRecovery(ctx, scope)
+	if err == nil || result.Status != "archive_recovery_reclamation_waiting" ||
+		result.OriginalReturn != "UNKNOWN" || len(result.Effects) != 0 {
+		t.Fatalf("original request did not reach reclaim and preserve refusal: %+v %v", result, err)
+	}
+	if _, err = l.ReclaimArchiveRecovery(ctx, scope); !errors.Is(err, ErrReleaseBusy) {
+		t.Fatalf("draining actor repeated original work after interrupted readback: %v", err)
+	}
+	cancel()
+	select {
+	case err = <-done:
+		if err != nil || l.TerminalCause() != "" {
+			t.Fatalf("unresolved original action invented terminal completion: %v %s", err, l.TerminalCause())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("isolated draining actor did not stop")
+	}
+}

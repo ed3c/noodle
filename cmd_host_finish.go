@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+
+	"github.com/poteto/noodle/loop"
 )
 
 func (h *noodleHost) finish(c *hostContext, runErr error) {
@@ -55,6 +57,13 @@ func (h *noodleHost) applyHostFinish(c *hostContext, runErr, releaseErr error) {
 		delete(h.contexts, c.receipt.ContextID)
 		if h.budget != nil {
 			h.budget.Unregister(c.receipt.ContextID)
+		}
+		if c.openShell && c.receiptSaved && c.receipt.CleanupCompleted &&
+			(c.receipt.TerminalCause == loop.TerminalAutoCompleted || c.receipt.TerminalCause == loop.TerminalExplicitCleanup) &&
+			len(h.contexts) == 0 && h.rolling != nil && h.sourceService == nil {
+			if err := h.startCompletedGoalRetirement(); err != nil {
+				fmt.Fprintln(os.Stderr, "automatic Goal retirement needs original readback:", err)
+			}
 		}
 	}
 }

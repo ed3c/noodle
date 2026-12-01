@@ -30,6 +30,7 @@ type HostContinuation struct {
 type releaseRequest struct {
 	continuation    *HostContinuation
 	archiveRecovery *archiveRecoveryRelease
+	archiveShutdown *archiveRecoveryShutdown
 	ctx             context.Context
 	reply           chan error
 	cleanup         bool

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/poteto/noodle/internal/admission"
 	"github.com/poteto/noodle/internal/filex"
@@ -52,6 +53,64 @@ type goalHostTemplateRegistration struct {
 
 var errGoalHostProfileReadback = errors.New("original Goal Host profile readback unavailable")
 
+func goalHostStateRoots() ([]string, error) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return nil, err
+	}
+	roots := []string{filepath.Join(cache, "noodle")}
+	if runtime.GOOS == "darwin" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, err
+		}
+		roots = append([]string{filepath.Join(home, "noodle-library")}, roots...)
+	}
+	return roots, nil
+}
+
+func goalHostStateRoot(goalFile string) (string, error) {
+	roots, err := goalHostStateRoots()
+	if err != nil {
+		return "", err
+	}
+	if len(roots) == 1 {
+		return roots[0], nil
+	}
+	goal, err := loopruntime.ReadSessionReadbackFile(goalFile, nil)
+	if err != nil {
+		return "", err
+	}
+	return selectGoalHostStateRoot(roots, goal)
+}
+
+func selectGoalHostStateRoot(roots []string, goal loopruntime.SessionReadbackFileRef) (string, error) {
+	// An exact Goal stays with its original owner across the macOS root change.
+	var original string
+	for _, root := range roots {
+		path := goalSelectionPath(root, goal)
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		canonical, err := filepath.EvalSymlinks(path)
+		if err != nil || canonical != path || !info.Mode().IsRegular() {
+			return "", errors.New("original Goal Host selection path differs")
+		}
+		if original != "" {
+			return "", errors.New("original Goal Host selection exists in multiple native roots")
+		}
+		original = root
+	}
+	if original != "" {
+		return original, nil
+	}
+	return roots[0], nil
+}
+
 func newHostGoalEnsureCmd() *cobra.Command {
 	var goal, profile, request string
 	var fresh bool
@@ -62,7 +121,7 @@ func newHostGoalEnsureCmd() *cobra.Command {
 		if !fresh && request != "" {
 			return errors.New("Host operation reference has no explicit new-Host selection")
 		}
-		cache, err := os.UserCacheDir()
+		root, err := goalHostStateRoot(goal)
 		if err != nil {
 			return err
 		}
@@ -74,7 +133,7 @@ func newHostGoalEnsureCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		result, err := ensureGoalHost(cmd.Context(), filepath.Join(cache, "noodle"), goal, profile, binary, request, ensureRollingHost)
+		result, err := ensureGoalHost(cmd.Context(), root, goal, profile, binary, request, ensureRollingHost)
 		if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(result); encodeErr != nil {
 			return encodeErr
 		}
@@ -242,6 +301,13 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 			if !historical {
 				if selected.Phase != "ready" && selected.Phase != "retired" {
 					return fail(errors.New("original Host creation is unresolved; new selection refused"))
+				}
+				if selected.Phase == "retired" {
+					next, err := requireCompletedHostRuntimeReleased(ctx, root, selected, binary)
+					if err != nil {
+						result.Next = next
+						return fail(err)
+					}
 				}
 				previous := selected
 				previous.Previous = nil

@@ -17,6 +17,7 @@ type hostShutdown struct {
 	results    chan hostShutdownResult
 	pending    int
 	diagnostic string
+	archives   map[string]hostRequest
 }
 
 type hostShutdownJob struct {
@@ -38,7 +39,9 @@ func (h *noodleHost) beginShutdown(serviceCtx context.Context) {
 	if h.shutdown != nil {
 		return
 	}
-	s := &hostShutdown{jobs: make(chan hostShutdownJob, len(h.contexts)+1), results: make(chan hostShutdownResult, len(h.contexts)+1)}
+	before := archiveShutdownCutoff()
+	s := &hostShutdown{jobs: make(chan hostShutdownJob, len(h.contexts)+1), results: make(chan hostShutdownResult, len(h.contexts)+1),
+		archives: make(map[string]hostRequest)}
 	h.shutdown = s
 	go func() {
 		for {
@@ -63,6 +66,10 @@ func (h *noodleHost) beginShutdown(serviceCtx context.Context) {
 	}()
 	// Let each original Loop stop its own sessions before releasing its services.
 	for _, c := range h.contexts {
+		if req, ok := h.holdShutdownArchive(serviceCtx, c, before); ok {
+			s.archives[c.receipt.ContextID] = req
+			continue
+		}
 		c.cancel()
 	}
 }
@@ -130,6 +137,10 @@ func (h *noodleHost) handleShutdownCall(req hostRequest, reply chan any) bool {
 	case "task_session_readback":
 		reply <- hostSessionReadback{SchemaVersion: 1, Status: "refused", Error: "Host shutdown is draining the original Loop", HostInstanceID: h.instanceID, ContextID: req.ContextID, RequestID: req.RequestID, Effects: []string{}}
 	case archiveRecoveryReclaimRequest:
+		if held, ok := h.shutdown.archives[req.ContextID]; ok && h.matchesShutdownArchive(held, req) {
+			delete(h.shutdown.archives, req.ContextID)
+			return false
+		}
 		reply <- archiveRecoveryReclaimWaiting(req, "Host shutdown is draining the original Loop")
 	default:
 		reply <- hostError("refused", errors.New("Host shutdown in progress; new work and context mutations refused"))

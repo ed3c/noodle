@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 )
 
@@ -15,11 +16,22 @@ func selectNativeFrontend() error {
 	if os.Getenv("NOODLE_SESSION_ID") != "" {
 		return nil
 	}
+	// Goal admission and retirement verify their own original generation.
+	args := os.Args[1:]
+	if slices.Contains(args, "ensure") || slices.Contains(args, "retire-empty") || slices.Contains(args, "retire-completed") {
+		command, _, err := NewRootCmd().Find(args)
+		if err == nil {
+			switch command.CommandPath() {
+			case "noodle host ensure", "noodle host retire-empty", "noodle host retire-completed":
+				return nil
+			}
+		}
+	}
 	for i := 1; i+1 < len(os.Args); i++ {
 		if os.Args[i] == "host" && (os.Args[i+1] == "serve" || os.Args[i+1] == "capabilities" || os.Args[i+1] == "switch" || os.Args[i+1] == "maintenance") {
 			return nil
 		}
-		if i+2 < len(os.Args) && os.Args[i] == "host" && os.Args[i+1] == "task" && (os.Args[i+2] == "capabilities" || os.Args[i+2] == "review-capabilities" || os.Args[i+2] == "session-readback" || os.Args[i+2] == "source-auth-plan") {
+		if i+2 < len(os.Args) && os.Args[i] == "host" && os.Args[i+1] == "task" && (os.Args[i+2] == "capabilities" || os.Args[i+2] == "review-capabilities" || os.Args[i+2] == "session-readback" || os.Args[i+2] == "source-auth-plan" || os.Args[i+2] == "settled-status") {
 			return nil
 		}
 	}
