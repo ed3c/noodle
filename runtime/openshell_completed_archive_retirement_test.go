@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -145,6 +146,10 @@ func archiveRetirementFixtureSources(t *testing.T, root string) map[string]Sessi
 func TestArchivedCheckoutRetiresTwoOriginalVMsWithoutReplay(t *testing.T) {
 	r, first, fixture, storage := retirementRuntimeFixture(t, "completed-archive")
 	ctx := t.Context()
+	retry := exec.CommandContext(ctx, "git", "-C", first.WorktreePath, "commit", "--allow-empty", "-m", "Advance retry baseline")
+	if output, err := retry.CombinedOutput(); err != nil {
+		t.Fatalf("create distinct retry candidate fixture: %v %s", err, output)
+	}
 	h, err := r.Dispatch(ctx, DispatchRequest{
 		Name: "retirement retry", Provider: first.Provider, Model: first.Model, Prompt: "produce result", SystemPrompt: "test",
 		Runtime: "openshell", WorktreePath: first.WorktreePath, AllowPrimaryCheckout: true, RetryCount: 1,
@@ -201,6 +206,17 @@ func TestArchivedCheckoutRetiresTwoOriginalVMsWithoutReplay(t *testing.T) {
 		}
 	})
 
+	if sessions[0].CandidateHead == sessions[1].CandidateHead {
+		t.Fatal("archive fixture must retain a distinct candidate for each VM")
+	}
+	crossed := slices.Clone(sessions)
+	crossed[1].CandidateHead = sessions[0].CandidateHead
+	if _, err := fixture.owner.RetireArchivedCheckoutSessions(ctx, r.config.Profile, maintenance, r.config.ContextID, r.config.RuntimeDir, repository, crossed, sources); err == nil {
+		t.Fatal("wrong second candidate was admitted")
+	}
+	if _, err := os.Stat(filepath.Join(fixture.root, "vm-deletions")); !os.IsNotExist(err) {
+		t.Fatal("second candidate mismatch let the first Delete escape", err)
+	}
 	got, err := fixture.owner.RetireArchivedCheckoutSessions(ctx, r.config.Profile, maintenance, r.config.ContextID, r.config.RuntimeDir, repository, sessions, sources)
 	if err != nil || len(got) != 2 {
 		t.Fatalf("archive batch did not retire both original VMs: %+v %v", got, err)
