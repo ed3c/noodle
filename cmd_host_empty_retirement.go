@@ -29,6 +29,9 @@ type emptyHostRetirementIntent struct {
 	Resources      loopruntime.SessionReadbackFileRef `json:"resources_before"`
 	Inventory      loopruntime.SessionReadbackFileRef `json:"machine_before"`
 	TemplatePolicy string                             `json:"template_policy"`
+	SettledOwners  map[string]string                  `json:"settled_owners,omitempty"`
+	OwnersSHA      string                             `json:"owners_sha256,omitempty"`
+	ExitedBefore   bool                               `json:"exited_before,omitempty"`
 }
 
 type emptyHostRetirementJournal struct {
@@ -38,44 +41,54 @@ type emptyHostRetirementJournal struct {
 }
 
 type emptyHostRetirementNative struct {
-	expectedInstance string
-	rpc              func(context.Context, string, hostRequest) (json.RawMessage, error)
-	observe          func(int) (procx.NativeIdentity, error)
-	budget           func(string) (*admission.Budget, error)
-	absent           func(procx.ProcessRecord) (bool, error)
-	verify           func(map[string]loopruntime.SessionReadbackFileRef) error
+	pinnedCLI         bool
+	settled           bool
+	legacyRoutingExit bool
+	expectedInstance  string
+	rpc               func(context.Context, string, hostRequest) (json.RawMessage, error)
+	observe           func(int) (procx.NativeIdentity, error)
+	budget            func(string) (*admission.Budget, error)
+	controlBudget     func(string) (*admission.Budget, error)
+	absent            func(procx.ProcessRecord) (bool, error)
+	verify            func(map[string]loopruntime.SessionReadbackFileRef) error
 }
 
 func nativeEmptyHostRetirement() emptyHostRetirementNative {
-	return emptyHostRetirementNative{rpc: nativeHostRPC, observe: procx.ObserveNativeIdentity,
-		absent: func(process procx.ProcessRecord) (bool, error) { return process.GroupAbsent() },
-		budget: func(root string) (*admission.Budget, error) {
-			directory, err := admission.DefaultMachineCapacityDirectory()
-			if err != nil {
-				return nil, err
-			}
-			if _, err = loopruntime.ReadSessionReadbackFile(filepath.Join(directory, "capacity.json"), nil); err != nil {
-				return nil, err
-			}
-			return preparationBudget(root + "/resident")
-		}}
+	return emptyHostRetirementNative{
+		rpc: nativeHostRPC, observe: procx.ObserveNativeIdentity,
+		absent:        func(process procx.ProcessRecord) (bool, error) { return process.GroupAbsent() },
+		budget:        func(root string) (*admission.Budget, error) { return existingRetirementBudget(root + "/resident") },
+		controlBudget: existingRetirementBudget,
+	}
+}
+
+func existingRetirementBudget(owner string) (*admission.Budget, error) {
+	directory, err := admission.DefaultMachineCapacityDirectory()
+	if err != nil {
+		return nil, err
+	}
+	if _, err = loopruntime.ReadSessionReadbackFile(filepath.Join(directory, "capacity.json"), nil); err != nil {
+		return nil, err
+	}
+	return preparationBudget(owner)
 }
 
 func newHostEmptyRetirementCmd() *cobra.Command {
 	var goal, expected string
-	var apply bool
+	var apply, settled bool
 	cmd := &cobra.Command{Use: "retire-empty", Short: "Retire one proven unused Goal Host and return its original resident reservation", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if cmd.Flags().Changed("expected-host-instance") && expected == "" {
 				return errors.New("original Host instance is missing")
 			}
-			cache, err := os.UserCacheDir()
+			root, err := goalHostStateRoot(goal)
 			if err != nil {
 				return err
 			}
 			native := nativeEmptyHostRetirement()
-			native.expectedInstance = expected
-			result, err := retireEmptyGoalHost(cmd.Context(), filepath.Join(cache, "noodle"), goal, apply, native)
+			native.settled, native.expectedInstance = settled, expected
+			native.pinnedCLI = expected != ""
+			result, err := retireEmptyGoalHost(cmd.Context(), root, goal, apply, native)
 			if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(result); encodeErr != nil {
 				return encodeErr
 			}
@@ -84,6 +97,7 @@ func newHostEmptyRetirementCmd() *cobra.Command {
 	cmd.Flags().StringVar(&goal, "goal-file", "", "Original immutable Goal source")
 	cmd.Flags().StringVar(&expected, "expected-host-instance", "", "Original Host instance returned by readback")
 	cmd.Flags().BoolVar(&apply, "apply", false, "Continue this original empty Host retirement; unknown effects are read back")
+	cmd.Flags().BoolVar(&settled, "settled", false, "Allow terminal contexts only after their original worker settlements and archived commit refs are verified")
 	_ = cmd.MarkFlagRequired("goal-file")
 	return cmd
 }
@@ -118,34 +132,110 @@ func sameEmptyRetirementSelection(before, current []byte) bool {
 	return err == nil && reflect.DeepEqual(a, b)
 }
 
-func saveEmptyRetirementGoalPhase(path string, original []byte, phase string) error {
-	current, err := os.ReadFile(path)
-	if err != nil || !sameEmptyRetirementSelection(original, current) {
-		return errors.New("original empty retirement Goal selection changed")
+func retirementGoalHistoryRow(fields map[string]json.RawMessage, root string) ([]json.RawMessage, int, error) {
+	var previous []json.RawMessage
+	if err := json.Unmarshal(fields["previous"], &previous); err != nil {
+		return nil, -1, err
+	}
+	index := -1
+	for i, raw := range previous {
+		var row goalHostSelection
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return nil, -1, err
+		}
+		if row.Root == root {
+			if index != -1 {
+				return nil, -1, errors.New("historical retirement Goal selection is ambiguous")
+			}
+			index = i
+		}
+	}
+	if index == -1 {
+		return nil, -1, errors.New("historical retirement Goal selection is missing")
+	}
+	return previous, index, nil
+}
+
+// The caller holds the Goal lock. Store and compare only the historical row
+// so a retirement cannot replace the successor or change its operation.
+func emptyRetirementSelectionPreimage(path, historicalRoot string) ([]byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil || historicalRoot == "" {
+		return raw, err
 	}
 	var fields map[string]json.RawMessage
-	if err = json.Unmarshal(current, &fields); err != nil {
+	if err = json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	previous, index, err := retirementGoalHistoryRow(fields, historicalRoot)
+	if err != nil {
+		return nil, err
+	}
+	return previous[index], nil
+}
+
+func saveEmptyRetirementGoalPhase(path string, original []byte, historicalRoot, phase string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
 		return err
 	}
-	fields["phase"], _ = json.Marshal(phase)
-	raw, err := json.Marshal(fields)
+	var fields map[string]json.RawMessage
+	if err = json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	current, row := raw, fields
+	var previous []json.RawMessage
+	var index int
+	if historicalRoot != "" {
+		previous, index, err = retirementGoalHistoryRow(fields, historicalRoot)
+		if err != nil {
+			return err
+		}
+		current = previous[index]
+		row = nil
+		if err = json.Unmarshal(current, &row); err != nil {
+			return err
+		}
+	}
+	if !sameEmptyRetirementSelection(original, current) {
+		return errors.New("original empty retirement Goal selection changed")
+	}
+	row["phase"], _ = json.Marshal(phase)
+	if historicalRoot != "" {
+		if previous[index], err = json.Marshal(row); err != nil {
+			return err
+		}
+		if fields["previous"], err = json.Marshal(previous); err != nil {
+			return err
+		}
+	}
+	raw, err = json.Marshal(fields)
 	if err != nil {
 		return err
 	}
 	return filex.WriteFileAtomicDurable(path, raw)
 }
 
-func emptyRetirementPool(root string, selected goalHostSelection) (hostPool, hostGeneration, error) {
+var errOriginalResidentPreparationMissing = errors.New("original resident preparation is missing")
+
+func emptyRetirementPool(root string, selected goalHostSelection, settled bool) (hostPool, hostGeneration, error) {
 	pool, err := readHostPool(root)
 	if err != nil {
 		return pool, hostGeneration{}, err
 	}
-	if len(pool.Generations) != 1 || len(pool.Owners) != 0 || len(pool.Queue) != 0 {
+	if len(pool.Generations) != 1 || !settled && len(pool.Owners) != 0 || len(pool.Queue) != 0 {
 		return pool, hostGeneration{}, errors.New("empty retirement has other generations, requests or version queue")
 	}
 	for _, generation := range pool.Generations {
-		if generation.SourceService != nil || generation.Preparation == nil || *generation.Preparation != selected.Preparation || generation.Binary != selected.Noodle.Path || generation.SHA != selected.Noodle.SHA256 || generation.Process.PID <= 1 || generation.Process.SessionID != generation.ID || generation.Process.StartedAt.IsZero() {
-			return pool, generation, errors.New("original empty resident identity is missing, foreign or protected")
+		if generation.SourceService != nil || generation.Binary != selected.Noodle.Path || generation.SHA != selected.Noodle.SHA256 ||
+			generation.Process.PID <= 1 || generation.Process.SessionID != generation.ID || generation.Process.StartedAt.IsZero() {
+			return pool, hostGeneration{}, errors.New("original empty resident identity is missing, foreign or protected")
+		}
+		if generation.Preparation == nil {
+			return pool, generation, errOriginalResidentPreparationMissing
+		}
+		if *generation.Preparation != selected.Preparation {
+			return pool, hostGeneration{}, errors.New("original empty resident preparation differs from the Goal selection")
 		}
 		if pool.Active != generation.ID && pool.Active != "" {
 			return pool, generation, errors.New("original empty resident active identity changed")
@@ -153,19 +243,15 @@ func emptyRetirementPool(root string, selected goalHostSelection) (hostPool, hos
 		if pool.Active == "" && generation.State != "retiring" && generation.State != "exiting" && generation.State != "exited" || pool.Active == generation.ID && generation.State != "active" {
 			return pool, generation, errors.New("original empty resident phase is unknown")
 		}
-		for _, directory := range []string{"controls", "openshell/custody"} {
-			entries, readErr := os.ReadDir(filepath.Join(root, directory))
+		if !settled || len(pool.Owners) == 0 {
+			entries, readErr := os.ReadDir(filepath.Join(root, "openshell", "custody"))
 			if readErr != nil && !os.IsNotExist(readErr) || len(entries) != 0 {
-				return pool, generation, errors.New("original empty Host has control or custody evidence; retirement refused")
+				return pool, generation, errors.New("original empty Host has custody evidence; retirement refused")
 			}
 		}
 		return pool, generation, nil
 	}
 	return pool, hostGeneration{}, errors.New("original empty resident generation missing")
-}
-
-func emptyRetirementResources(ctx context.Context, root string, generation hostGeneration, native emptyHostRetirementNative) (json.RawMessage, procx.NativeIdentity, error) {
-	return residentRetirementResources(ctx, root, generation, native, false)
 }
 
 func residentRetirementResources(ctx context.Context, root string, generation hostGeneration, native emptyHostRetirementNative, completed bool) (json.RawMessage, procx.NativeIdentity, error) {
@@ -197,7 +283,8 @@ func residentRetirementResources(ctx context.Context, root string, generation ho
 	if err = json.Unmarshal(raw, &observed); err != nil {
 		return raw, procx.NativeIdentity{}, err
 	}
-	if observed.Protocol != hostProtocol || observed.Root != root || observed.Dir != generation.Directory || observed.PID != generation.Process.PID || observed.Instance != generation.ID || observed.Binary != generation.Binary || observed.SHA != generation.SHA || observed.Contexts == nil || *observed.Contexts != 0 || observed.Rolling != 1 || observed.RollingError != "" || len(observed.Source) != 0 || observed.Shutdown == nil || observed.Shutdown.Requested == nil || *observed.Shutdown.Requested || observed.Residents == nil || observed.Residents.Error != nil || observed.Residents.Records == nil || !completed && len(observed.Residents.Records) != 0 || observed.Resources == nil {
+	routingErrorAllowed := observed.RollingError == "" || native.legacyRoutingExit && observed.RollingError == legacyCompletedRoutingExitError
+	if observed.Protocol != hostProtocol || observed.Root != root || observed.Dir != generation.Directory || observed.PID != generation.Process.PID || observed.Instance != generation.ID || observed.Binary != generation.Binary || observed.SHA != generation.SHA || observed.Contexts == nil || *observed.Contexts != 0 || observed.Rolling != 1 || !routingErrorAllowed || len(observed.Source) != 0 || observed.Shutdown == nil || observed.Shutdown.Requested == nil || *observed.Shutdown.Requested || observed.Residents == nil || observed.Residents.Error != nil || observed.Residents.Records == nil || !completed && len(observed.Residents.Records) != 0 || observed.Resources == nil {
 		return raw, procx.NativeIdentity{}, errors.New("original empty Host resources are foreign, busy or unknown")
 	}
 	for _, resident := range observed.Residents.Records {
@@ -224,57 +311,103 @@ func residentRetirementResources(ctx context.Context, root string, generation ho
 func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply bool, native emptyHostRetirementNative) (map[string]any, error) {
 	result := map[string]any{"schema": 1, "owner": "Noodle.Host", "status": "refused", "effects": []string{}}
 	fail := func(err error) (map[string]any, error) { result["error"] = err.Error(); return result, err }
-	if native.expectedInstance != "" && !validPoolID(native.expectedInstance) {
+	pinned := native.pinnedCLI
+	if pinned {
+		result["next"] = nil
+	}
+	if (pinned || native.expectedInstance != "") && !validPoolID(native.expectedInstance) {
 		return fail(errors.New("original Host instance is invalid"))
 	}
 	goal, err := loopruntime.ReadSessionReadbackFile(goalFile, nil)
 	if err != nil {
 		return fail(err)
 	}
-	selectionPath := filepath.Join(ownerRoot, "goals", hostDigest([]byte(goal.Path+"\x00"+goal.SHA256))+".json")
-	var selected goalHostSelection
-	if _, err = loopruntime.ReadSessionReadbackFile(selectionPath, &selected); err != nil || selected.Goal != goal {
-		return fail(errors.New("original empty retirement Goal selection unavailable"))
+	selectionPath := goalSelectionPath(ownerRoot, goal)
+	selected, historical, err := readRetirementGoalSelection(ownerRoot, goal, native.expectedInstance)
+	if err != nil {
+		return fail(err)
 	}
 	if selected.Phase != "ready" && selected.Phase != "retiring" && selected.Phase != "retired" {
 		return fail(errors.New("original Goal Host has an unresolved preparation"))
 	}
 	root := selected.Root
+	var historicalRoot string
+	if historical {
+		historicalRoot = root
+	}
+	readExisting := pinned || historical
 	if canonical, e := filepath.EvalSymlinks(root); e != nil || canonical != root || !filepath.IsAbs(root) {
 		return fail(errors.New("original empty Host root is not canonical"))
 	}
 	result["goal"], result["host_root"] = goal, root
-	next := []string{os.Args[0], "host", "retire-empty", "--goal-file", goal.Path, "--apply"}
-	if native.expectedInstance != "" {
-		next = append(next, "--expected-host-instance", native.expectedInstance)
+	executable := os.Args[0]
+	if pinned {
+		executable, err = os.Executable()
+		if err != nil {
+			return fail(err)
+		}
+		executable, err = filepath.EvalSymlinks(executable)
+		if err != nil {
+			return fail(err)
+		}
 	}
-	result["next"] = map[string]any{"owner": "Noodle.Host", "operation": "empty_host_retirement", "argv": next}
+	args := []string{executable, "host", "retire-empty", "--goal-file", goal.Path}
+	if pinned {
+		args = append(args, "--expected-host-instance", native.expectedInstance)
+	}
+	if native.settled {
+		result["owner"] = "noodle.swap-manager"
+	}
+	next := func(mutation bool) map[string]any {
+		verb := "empty_host_retirement_readback"
+		argv := append([]string{}, args...)
+		if mutation {
+			verb = "empty_host_retirement"
+			argv = append(argv, "--apply")
+		}
+		if native.settled {
+			argv = append(argv, "--settled")
+		}
+		return map[string]any{"owner": result["owner"], "operation": verb, "argv": argv}
+	}
+	if !historical && !pinned {
+		result["next"] = next(true)
+	}
 	journalPath, intentPath := filepath.Join(root, "empty-retirement.json"), filepath.Join(root, "empty-retirement-intent.json")
 	var journal emptyHostRetirementJournal
 	_, journalErr := loopruntime.ReadSessionReadbackFile(journalPath, &journal)
+	if historical && (selected.Phase == "retired" && (journalErr != nil || journal.Phase != "retired") ||
+		selected.Phase == "retiring" && journalErr != nil) {
+		return fail(errors.New("historical Host retirement journal is missing or differs"))
+	}
 	if journalErr != nil && !os.IsNotExist(journalErr) {
 		return fail(journalErr)
 	}
 	var savedIntent emptyHostRetirementIntent
 	if journalErr == nil {
 		ref, e := loopruntime.ReadSessionReadbackFile(intentPath, &savedIntent)
-		if e != nil || ref != journal.Intent || journal.Schema != 1 || savedIntent.Schema != 1 || savedIntent.Goal != goal || savedIntent.Selected.Root != root || journal.Phase != "prepared" && journal.Phase != "fenced" && journal.Phase != "retired" {
+		if e != nil || ref != journal.Intent || journal.Schema != 1 || savedIntent.Schema != 1 || savedIntent.Goal != goal ||
+			savedIntent.Selected.Root != root || savedIntent.Generation.Preparation == nil ||
+			journal.Phase != "prepared" && journal.Phase != "fenced" && journal.Phase != "retired" {
 			return fail(errors.New("original empty retirement intent is missing, foreign or changed"))
 		}
 		if native.expectedInstance != "" && savedIntent.Generation.ID != native.expectedInstance {
 			return fail(errors.New("original Host retirement generation changed"))
 		}
+		if native.settled != (savedIntent.OwnersSHA != "") {
+			return fail(errors.New("original retirement mode differs"))
+		}
 		result["host_pid"], result["host_instance_id"] = savedIntent.Generation.Process.PID, savedIntent.Generation.ID
 		original, e := os.ReadFile(savedIntent.Selection.Path)
-		current, currentErr := os.ReadFile(selectionPath)
-		if e != nil || currentErr != nil || hostDigest(original) != savedIntent.Selection.SHA256 || !sameEmptyRetirementSelection(original, current) {
+		if e != nil || hostDigest(original) != savedIntent.Selection.SHA256 ||
+			!matchesRetirementGoalSelection(original, selectionPath, selected, historical) {
 			return fail(errors.New("original empty retirement Goal history changed"))
 		}
-		if apply {
+		if apply && !readExisting {
 			result["status"], result["effects_possible"] = "unknown", true
 		}
 	}
-	if !apply {
+	if !apply || readExisting && journalErr == nil {
 		if journalErr == nil {
 			if journal.Phase != "prepared" {
 				budget, e := native.budget(root)
@@ -282,26 +415,57 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 					return fail(e)
 				}
 				fence := admission.EmptyResidentRetirementFence{HostRoot: root, Generation: savedIntent.Generation.ID, Intent: admission.MachineSettlementFile(journal.Intent), Inventory: admission.MachineSettlementFile(savedIntent.Inventory)}
-				closed, e := budget.ReadEmptyResidentRetirement(*savedIntent.Generation.Preparation, fence)
+				closed, e := budget.ReadSettledResidentRetirement(*savedIntent.Generation.Preparation, fence, savedIntent.SettledOwners)
 				if e != nil || journal.Phase == "retired" && !closed {
 					return fail(errors.New("original empty retirement machine closure unavailable"))
 				}
 			}
+			if pinned && journal.Phase == "retired" {
+				witness, e := readPinnedEmptyRetirementExit(ctx, root, selected, savedIntent.Generation, native)
+				if e != nil {
+					return fail(e)
+				}
+				result["process_group_absent"], result["lease_returned"], result["resident_exit"] = true, true, witness
+			}
 			result["status"], result["journal"] = journal.Phase, journal
+			if pinned && journal.Phase != "retired" {
+				result["next"] = next(false)
+			}
 			return result, nil
 		}
-		pool, generation, e := emptyRetirementPool(root, selected)
-		if e != nil || pool.Active != generation.ID || generation.State != "active" {
+		pool, generation, e := emptyRetirementPool(root, selected, native.settled)
+		if e != nil {
+			if native.expectedInstance != "" && generation.ID == native.expectedInstance &&
+				pool.Active == generation.ID && generation.State == "active" {
+				result["host_pid"], result["host_instance_id"] = generation.Process.PID, generation.ID
+			}
+			return fail(fmt.Errorf("original empty Host is not an active unused generation: %w", e))
+		}
+		if pool.Active != generation.ID || generation.State != "active" || native.expectedInstance != "" && generation.ID != native.expectedInstance {
 			return fail(errors.New("original empty Host is not an active unused generation"))
 		}
-		if native.expectedInstance != "" && generation.ID != native.expectedInstance {
-			return fail(errors.New("original Host retirement generation changed"))
-		}
 		result["host_pid"], result["host_instance_id"] = generation.Process.PID, generation.ID
-		if _, _, e = emptyRetirementResources(ctx, root, generation, native); e != nil {
+		if _, e := readRetiredTaskControls(ctx, selected, pool, generation, native); e != nil {
 			return fail(e)
 		}
+		if _, _, _, e = observeRetirementResources(ctx, root, generation, native); e != nil {
+			return fail(e)
+		}
+		if native.settled {
+			budget, e := native.budget(root)
+			if e != nil {
+				return fail(e)
+			}
+			_, commits, e := readSettledRetirement(ctx, root, generation, pool.Owners, budget)
+			if e != nil {
+				return fail(e)
+			}
+			result["commits"] = commits
+		}
 		result["status"] = "empty_actor_observed"
+		if pinned {
+			result["next"] = next(true)
+		}
 		return result, nil
 	}
 	goalLock, err := lockfile.Acquire(ctx, selectionPath+".lock")
@@ -309,13 +473,32 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 		return fail(err)
 	}
 	defer goalLock.Close()
-	var lockedSelection goalHostSelection
-	if _, err = loopruntime.ReadSessionReadbackFile(selectionPath, &lockedSelection); err != nil || !reflect.DeepEqual(lockedSelection, selected) {
+	lockedSelection, lockedHistory, err := readRetirementGoalSelection(ownerRoot, goal, native.expectedInstance)
+	if err != nil || lockedHistory != historical || !reflect.DeepEqual(lockedSelection, selected) {
 		return fail(errors.New("original empty retirement Goal selection changed before admission"))
+	}
+	if readExisting {
+		if _, err = os.Lstat(journalPath); err == nil {
+			return retireEmptyGoalHost(ctx, ownerRoot, goalFile, false, native)
+		} else if !os.IsNotExist(err) {
+			return fail(err)
+		}
+	}
+	initialPool, initialGeneration, err := emptyRetirementPool(root, selected, native.settled)
+	if err != nil {
+		return fail(err)
+	}
+	if native.expectedInstance != "" && initialGeneration.ID != native.expectedInstance {
+		return fail(errors.New("original Host retirement generation changed"))
+	}
+	verifiedControls, err := readRetiredTaskControls(ctx, selected, initialPool, initialGeneration, native)
+	if err != nil {
+		return fail(err)
 	}
 	var initialResources json.RawMessage
 	var initialIdentity procx.NativeIdentity
 	var initialTemplatePolicy string
+	var exitedBefore bool
 	if journalErr != nil {
 		reservation, e := loopruntime.ReadGoalOpenShellProfile(root)
 		if e != nil || reservation.Profile != selected.Profile || reservation.Template != selected.Template {
@@ -326,14 +509,7 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 		if e != nil || binary != selected.Noodle {
 			return fail(errors.New("original empty Host binary changed"))
 		}
-		_, initialGeneration, e := emptyRetirementPool(root, selected)
-		if e != nil {
-			return fail(e)
-		}
-		if native.expectedInstance != "" && initialGeneration.ID != native.expectedInstance {
-			return fail(errors.New("original Host retirement generation changed"))
-		}
-		initialResources, initialIdentity, e = emptyRetirementResources(ctx, root, initialGeneration, native)
+		initialResources, initialIdentity, exitedBefore, e = observeRetirementResources(ctx, root, initialGeneration, native)
 		if e != nil {
 			return fail(e)
 		}
@@ -348,17 +524,34 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 			poolLock.Close()
 		}
 	}()
-	pool, generation, err := emptyRetirementPool(root, selected)
+	pool, generation, err := emptyRetirementPool(root, selected, native.settled)
 	if err != nil {
 		return fail(err)
 	}
 	if native.expectedInstance != "" && generation.ID != native.expectedInstance {
 		return fail(errors.New("original Host retirement generation changed"))
 	}
+	if err = verifyRetiredTaskControlEvidence(root, verifiedControls); err != nil {
+		return fail(err)
+	}
 	result["host_pid"], result["host_instance_id"] = generation.Process.PID, generation.ID
 	budget, err := native.budget(root)
 	if err != nil {
 		return fail(err)
+	}
+	var contexts map[string]string
+	var ownersSHA string
+	if native.settled {
+		var commits []string
+		contexts, commits, err = readSettledRetirement(ctx, root, generation, pool.Owners, budget)
+		if err != nil {
+			return fail(err)
+		}
+		ownersSHA, err = managedOwnersSHA(pool.Owners, "")
+		if err != nil {
+			return fail(err)
+		}
+		result["commits"] = commits
 	}
 	var intent emptyHostRetirementIntent
 	if journalErr == nil {
@@ -370,11 +563,14 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 		if pool.Active != generation.ID || generation.State != "active" || selected.Phase != "ready" {
 			return fail(errors.New("original empty resident is not eligible for a new intent"))
 		}
-		before, e := os.ReadFile(selectionPath)
+		before, e := emptyRetirementSelectionPreimage(selectionPath, historicalRoot)
 		if e != nil {
 			return fail(e)
 		}
 		result["status"], result["effects_possible"] = "unknown", true
+		if pinned {
+			result["next"] = next(false)
+		}
 		selection, e := retirementImmutableFile(filepath.Join(root, "empty-retirement-goal-before.json"), before)
 		if e != nil {
 			return fail(e)
@@ -395,7 +591,7 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 		if e != nil {
 			return fail(e)
 		}
-		intent = emptyHostRetirementIntent{Schema: 1, Goal: goal, Selection: selection, Selected: selected, Generation: generation, Native: initialIdentity, Resources: resources, Inventory: inventory, TemplatePolicy: initialTemplatePolicy}
+		intent = emptyHostRetirementIntent{Schema: 1, Goal: goal, Selection: selection, Selected: selected, Generation: generation, Native: initialIdentity, Resources: resources, Inventory: inventory, TemplatePolicy: initialTemplatePolicy, SettledOwners: contexts, OwnersSHA: ownersSHA, ExitedBefore: exitedBefore}
 		encoded, e := json.Marshal(intent)
 		if e != nil {
 			return fail(e)
@@ -409,19 +605,25 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 			return fail(err)
 		}
 	}
+	if ownersSHA != intent.OwnersSHA {
+		return fail(errors.New("original retirement owner history changed"))
+	}
 	before, err := os.ReadFile(intent.Selection.Path)
 	if err != nil || hostDigest(before) != intent.Selection.SHA256 {
 		return fail(errors.New("original empty retirement Goal preimage changed"))
 	}
 	if selected.Phase != "retired" {
+		if err = verifyRetiredTaskControlEvidence(root, verifiedControls); err != nil {
+			return fail(err)
+		}
 		result["status"], result["effects_possible"] = "unknown", true
-		if err = saveEmptyRetirementGoalPhase(selectionPath, before, "retiring"); err != nil {
+		if err = saveEmptyRetirementGoalPhase(selectionPath, before, historicalRoot, "retiring"); err != nil {
 			return fail(err)
 		}
 	}
 	result["effects"] = []string{"original_goal_retirement_fence"}
 	fence := admission.EmptyResidentRetirementFence{HostRoot: root, Generation: generation.ID, Intent: admission.MachineSettlementFile(journal.Intent), Inventory: admission.MachineSettlementFile(intent.Inventory)}
-	if err = budget.FenceEmptyResidentPreparation(*generation.Preparation, fence, func(source admission.PreparationSource) error {
+	if err = budget.FenceSettledResidentPreparation(*generation.Preparation, fence, intent.SettledOwners, func(source admission.PreparationSource) error {
 		if source.Bindings["host_root"] != root || source.Bindings["native_root"] != ownerRoot || source.Bindings["binary_path"] != generation.Binary || source.Bindings["binary_sha256"] != generation.SHA || source.Bindings["goal_path"] != goal.Path || source.Bindings["goal_sha256"] != goal.SHA256 || source.Bindings["template_path"] != selected.Template.Path || source.Bindings["template_sha256"] != selected.Template.SHA256 || source.Bindings["template_policy"] != intent.TemplatePolicy {
 			return errors.New("original empty resident Goal source differs")
 		}
@@ -435,6 +637,13 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 		if err := verify(map[string]loopruntime.SessionReadbackFileRef{"goal": goal, "template": selected.Template, "binary": selected.Noodle, "profile": selected.Profile}); err != nil {
 			return err
 		}
+		if intent.ExitedBefore {
+			_, _, exited, err := observeRetirementResources(ctx, root, generation, native)
+			if err != nil || !exited {
+				return errors.New("original resident exit changed before fencing")
+			}
+			return nil
+		}
 		identity, e := native.observe(generation.Process.PID)
 		if e != nil || !intent.Native.SameGeneration(identity) {
 			return errors.New("original empty Host kernel generation changed before fencing")
@@ -447,6 +656,9 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 	if pool.Active == generation.ID {
 		pool.Active = ""
 		generation.State = "retiring"
+		if intent.ExitedBefore {
+			generation.State = "exited"
+		}
 		pool.Generations[generation.ID] = generation
 		encoded, e := json.MarshalIndent(pool, "", "  ")
 		if e != nil {
@@ -463,7 +675,7 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 	// unknown and makes the next empty check refuse; it is never deleted.
 	poolLock.Close()
 	locked = false
-	if _, identity, e := emptyRetirementResources(ctx, root, generation, native); e == nil {
+	if _, identity, e := residentRetirementResources(ctx, root, generation, native, native.settled); e == nil {
 		if !intent.Native.SameGeneration(identity) {
 			return fail(errors.New("original empty Host kernel generation changed"))
 		}
@@ -477,19 +689,27 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for {
-		current, currentGeneration, e := emptyRetirementPool(root, selected)
+		current, currentGeneration, e := emptyRetirementPool(root, selected, native.settled)
 		if e != nil || current.Active != "" {
 			return fail(errors.New("original empty retirement fenced pool changed"))
 		}
+		if native.settled {
+			if sha, e := managedOwnersSHA(current.Owners, ""); e != nil || sha != intent.OwnersSHA {
+				return fail(errors.New("original retirement owner history changed after fencing"))
+			}
+		}
 		absent, absenceErr := native.absent(generation.Process)
 		if absenceErr == nil && absent && currentGeneration.ResidentExit != nil {
-			if _, err = budget.ReadEmptyResidentRetirement(*currentGeneration.Preparation, fence); err != nil {
+			if err = verifyRetiredTaskControlEvidence(root, verifiedControls); err != nil {
+				return fail(err)
+			}
+			if _, err = budget.ReadSettledResidentRetirement(*currentGeneration.Preparation, fence, intent.SettledOwners); err != nil {
 				return fail(err)
 			}
 			if err = returnHostResidentResourcesWithGroupReadback(root, currentGeneration, budget, native.absent); err != nil {
 				return fail(err)
 			}
-			if err = saveEmptyRetirementGoalPhase(selectionPath, before, "retired"); err != nil {
+			if err = saveEmptyRetirementGoalPhase(selectionPath, before, historicalRoot, "retired"); err != nil {
 				return fail(err)
 			}
 			journal.Phase = "retired"
@@ -497,6 +717,9 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 				return fail(err)
 			}
 			result["status"], result["journal"], result["next"] = "retired", journal, nil
+			if pinned {
+				result["process_group_absent"], result["lease_returned"], result["resident_exit"] = true, true, *currentGeneration.ResidentExit
+			}
 			result["effects"] = []string{"original_goal_retirement_fence", "original_resident_machine_fence", "original_host_routing_fence", "original_actor_exit_witness", "original_resident_reservation_returned"}
 			return result, nil
 		}
@@ -507,6 +730,30 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+}
+
+func readPinnedEmptyRetirementExit(ctx context.Context, root string, selected goalHostSelection, original hostGeneration, native emptyHostRetirementNative) (loopruntime.SessionReadbackFileRef, error) {
+	var empty loopruntime.SessionReadbackFileRef
+	pool, generation, err := emptyRetirementPool(root, selected, native.settled)
+	if err != nil || pool.Active != "" || selected.Phase != "retired" || generation.ID != original.ID ||
+		generation.Process != original.Process || generation.Binary != original.Binary || generation.SHA != original.SHA {
+		return empty, errors.New("original empty retirement pool no longer confirms the retired generation")
+	}
+	if _, err = readRetiredTaskControls(ctx, selected, pool, generation, native); err != nil {
+		return empty, err
+	}
+	witness, err := readResidentExitWitness(root, generation)
+	if err != nil {
+		return empty, err
+	}
+	if native.absent == nil {
+		return empty, errors.New("original empty Host process group reader is unavailable")
+	}
+	absent, err := native.absent(generation.Process)
+	if err != nil || !absent {
+		return empty, errors.New("original empty Host process group exit is unresolved")
+	}
+	return witness, nil
 }
 
 func saveEmptyHostRetirement(path string, journal emptyHostRetirementJournal) error {

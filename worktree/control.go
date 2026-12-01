@@ -114,7 +114,7 @@ func PrepareTaskControlWithAdmission(ctx context.Context, hostRoot, taskFile str
 	priorRaw, priorErr := os.ReadFile(path)
 	if priorErr == nil {
 		var prior TaskControl
-		if json.Unmarshal(priorRaw, &prior) != nil || (prior.Schema != 1 && prior.Schema != 2) || prior.Task != result.Task || prior.Repository != result.Repository || prior.ControlRoot != result.ControlRoot || prior.Branch != result.Branch {
+		if json.Unmarshal(priorRaw, &prior) != nil || (prior.Schema != 1 && prior.Schema != 2) || prior.Task != result.Task || prior.Repository != result.Repository || prior.ControlRoot != result.ControlRoot || prior.Branch != result.Branch || (prior.Status != "creating" && prior.Status != "prepared") {
 			return result, errors.New("original task control binding changed")
 		}
 		result = prior

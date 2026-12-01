@@ -93,7 +93,9 @@ func capture(root string, excluded []string, includeGit bool) (Tree, error) {
 		e := Entry{Mode: uint32(st.Mode().Perm()), Metadata: meta, HasMetadata: true}
 		switch {
 		case st.Mode()&os.ModeSymlink != 0:
-			e.Kind = "link"
+			// The existing link tuple preserves target text and link metadata.
+			// Link permission bits are outside that wire format and are not applied on restore.
+			e.Kind, e.Mode = "link", 0
 			e.Target, err = os.Readlink(path)
 			if !utf8.ValidString(e.Target) {
 				return errors.New("symlink target cannot be represented losslessly")

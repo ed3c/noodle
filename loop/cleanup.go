@@ -13,7 +13,13 @@ import (
 )
 
 func (l *Loop) cleanupAutomatic() error {
-	if !l.deps.CleanupCompleted || l.effectiveMode() == state.RunModeManual || l.state == StatePaused || l.state == StateDraining {
+	if !l.deps.CleanupCompleted {
+		return fmt.Errorf("%w: automatic cleanup disabled", ErrReleaseBusy)
+	}
+	if l.state == StatePaused {
+		return l.cleanupSettledLocalArchive(nil, true)
+	}
+	if l.effectiveMode() == state.RunModeManual || l.state == StateDraining {
 		return fmt.Errorf("%w: automatic cleanup disabled or dispatch hold retained", ErrReleaseBusy)
 	}
 	return l.cleanupCompleted(true)

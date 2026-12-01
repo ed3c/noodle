@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/poteto/noodle/internal/lockfile"
@@ -317,7 +318,10 @@ func checkCheckoutDisposition(r CheckoutRequest, s Source, t Tree) error {
 	}
 	for rel, e := range t.Entries {
 		if e.Kind == "link" {
-			return fmt.Errorf("checkout symlink HOLD: %s", rel)
+			if err := verifyTrackedCheckoutLink(s, t, rel, e.Target); err != nil {
+				return fmt.Errorf("checkout symlink HOLD: %s: %w", rel, err)
+			}
+			continue
 		}
 		if s.Tracked[rel] {
 			continue
@@ -363,6 +367,101 @@ func checkCheckoutDisposition(r CheckoutRequest, s Source, t Tree) error {
 	}
 	if len(known) != 0 {
 		return errors.New("checkout disposition contains foreign/absent/tracked entries")
+	}
+	return nil
+}
+
+func verifyTrackedCheckoutLink(s Source, t Tree, rel, target string) error {
+	if !s.Tracked[rel] || !safeRelative(rel) {
+		return errors.New("link is not tracked by the original Git index")
+	}
+	leaf, ok := checkoutLinkTargetPath(t, rel, target)
+	if !ok {
+		return errors.New("link target is not a preserved checkout path")
+	}
+	tree, err := git(s.Path, "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z", s.Head, "--", rel)
+	if err != nil {
+		return err
+	}
+	metadata, path, found := strings.Cut(tree, "\t")
+	fields := strings.Split(metadata, " ")
+	if !found || path != rel+"\x00" || len(fields) != 3 || fields[0] != "120000" || fields[1] != "blob" {
+		return errors.New("original commit does not contain the exact symlink")
+	}
+	index, err := git(s.Path, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", rel)
+	if err != nil {
+		return err
+	}
+	if index != "120000 "+fields[2]+" 0\t"+rel+"\x00" {
+		return errors.New("original symlink index entry differs from its commit")
+	}
+	oid, err := gitInput(s.Path, strings.NewReader(target), "hash-object", "--no-filters", "--stdin")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(oid) != fields[2] {
+		return errors.New("symlink text differs from its original Git blob")
+	}
+	if _, present := t.Entries[leaf]; !present {
+		return verifyMissingCheckoutLinkLeaf(s, t, leaf)
+	}
+	return nil
+}
+
+// Check the captured names one component at a time. Cleaning the target first
+// could hide a symlink traversal followed by "..".
+func checkoutLinkTargetPath(t Tree, rel, target string) (string, bool) {
+	if target == "" || filepath.IsAbs(target) {
+		return "", false
+	}
+	path := filepath.Dir(rel)
+	parts := strings.Split(target, string(filepath.Separator))
+	for i, part := range parts {
+		switch part {
+		case "", ".":
+			continue
+		case "..":
+			if path == "." {
+				return "", false
+			}
+			path = filepath.Dir(path)
+		default:
+			path = filepath.Join(path, part)
+			entry, present := t.Entries[path]
+			last := i == len(parts)-1
+			if !present && last {
+				return path, true
+			}
+			if entry.Kind != "dir" && (entry.Kind != "file" || !last) {
+				return "", false
+			}
+		}
+	}
+	return path, path != "."
+}
+
+func verifyMissingCheckoutLinkLeaf(s Source, t Tree, leaf string) error {
+	if leaf == ".git" || slices.Contains(t.Excluded, leaf) {
+		return errors.New("link target is outside the preserved checkout inventory")
+	}
+	root, err := os.OpenRoot(s.Path)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	parent, err := root.Lstat(filepath.Dir(leaf))
+	if err != nil || !parent.IsDir() {
+		return errors.Join(errors.New("link target parent is no longer an original directory"), err)
+	}
+	if _, err = root.Lstat(leaf); !os.IsNotExist(err) {
+		return errors.Join(errors.New("missing link target is present or checkout absence is unresolved"), err)
+	}
+	entry, err := git(s.Path, "--no-replace-objects", "--literal-pathspecs", "ls-tree", "-z", s.Head, "--", leaf)
+	if err != nil {
+		return err
+	}
+	if entry != "" {
+		return errors.New("missing link target exists in the original Git commit")
 	}
 	return nil
 }

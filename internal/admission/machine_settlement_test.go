@@ -103,6 +103,86 @@ func TestMachineSettlementSameOriginalLeaseReturnsExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestMachineLedgerReadsRetainedFailedReviewAlongsideOrdinaryLease(t *testing.T) {
+	for _, kind := range []string{"live", "transferred", "missing-source", "foreign-source", "malformed-transfer"} {
+		t.Run(kind, func(t *testing.T) {
+			b, _, original, ordinary := settlementFixture(t)
+			root := ordinary.Binding.ProjectDir
+			retained := ordinary
+			retained.Binding.ContextID = "failed-review-context"
+			retained.Binding.ProjectDir = filepath.Join(root, "failed-review-project")
+			retained.Binding.OrderID = "failed-review-order"
+			retained.Binding.AttemptID = "failed-review-attempt"
+			retained.Binding.SessionID = "failed-review-session"
+			retained.Binding.WorktreePath = filepath.Join(retained.Binding.ProjectDir, ".worktrees", "retained")
+			retained.NativeAttemptID = "failed-review-native-attempt"
+			retained.SandboxID = "failed-review-vm"
+			retained.CheckoutOperation = retainedFailedReviewCheckout
+			retained.Sources = map[string]MachineSettlementFile{}
+			for _, role := range []string{"failed_review_disposition", "canonical_snapshot", "rejected_review_events", "rejected_candidate", "successor_candidate", "successor_acceptance", "native_custody"} {
+				retained.Sources[role] = MachineSettlementFile{Path: filepath.Join(root, role), SHA256: strings.Repeat("a", 64)}
+			}
+			switch kind {
+			case "transferred":
+				retained.Sources["transfer_executor"] = MachineSettlementFile{Path: filepath.Join(root, "successor-noodle"), SHA256: strings.Repeat("b", 64)}
+			case "missing-source":
+				delete(retained.Sources, "successor_acceptance")
+			case "foreign-source":
+				retained.Sources["archive_recovery_disposition"] = retained.Sources["failed_review_disposition"]
+			case "malformed-transfer":
+				retained.Sources["transfer_executor"] = MachineSettlementFile{Path: "relative-noodle", SHA256: strings.Repeat("b", 64)}
+			}
+			host := filepath.Join(root, "failed-review-host")
+			failed := MachineSessionLease{ID: "failed-review-lease", Owner: host + "/generation", Source: original.Source,
+				ContextID: retained.Binding.ContextID, Binding: &retained.Binding}
+			// Load the persisted row produced by the other owner without using this package's writer.
+			if err := b.machine.access(false, func(state *machineState) (bool, error) {
+				row := state.Leases[original.ID]
+				row.Owner, row.ContextID, row.OrderID = failed.Owner, failed.ContextID, retained.Binding.OrderID
+				row.Binding, row.Settlement = &retained.Binding, &retained
+				state.Leases[failed.ID] = row
+				return true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			leases, err := b.MachineSessionLeases(original.ContextID, ordinary.Binding.ProjectDir)
+			if kind != "live" && kind != "transferred" {
+				if err == nil {
+					t.Fatal("malformed retained checkout settlement passed the ledger reader")
+				}
+				return
+			}
+			if err != nil || len(leases) != 1 || leases[0].ID != original.ID || b.Snapshot().MachineCapacity.Leases != 1 {
+				t.Fatal("retained checkout settlement blocked or changed the ordinary held lease", leases, err)
+			}
+			if err := b.machine.access(false, func(state *machineState) (bool, error) {
+				_, _, archiveErr := archiveRecoverySettlementIn(state, failed, retained.Sources["failed_review_disposition"])
+				_, retirementErr := settledResidentRows(state, host, "resident", map[string]string{failed.ContextID: failed.Binding.ProjectDir})
+				if archiveErr == nil || retirementErr == nil {
+					t.Fatal("retained checkout became archive reclamation or completed retirement proof")
+				}
+				return false, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			foreign := retained
+			foreign.Binding, foreign.Sources = ordinary.Binding, ordinary.Sources
+			if err := b.SettleMachineSession(original, foreign); err == nil || !strings.Contains(err.Error(), "failed-review owner") {
+				t.Fatal("ordinary settlement could persist a failed-review receipt", err)
+			}
+			peer, _ := capacityFixtureBudget(t, b.machine.dir, filepath.Join(root, "failed-review-quota"), failed.Owner, capacityFixtureClaim(root))
+			replayed := ordinary
+			replayed.Binding = retained.Binding
+			if err := peer.SettleMachineSession(failed, replayed); err == nil || !strings.Contains(err.Error(), "settled by the failed-review owner") {
+				t.Fatal("ordinary settlement used the failed-review receipt as its ACK", err)
+			}
+			if err := b.SettleMachineSession(original, ordinary); err != nil {
+				t.Fatal("normal settlement could not proceed alongside retained checkout", err)
+			}
+		})
+	}
+}
+
 func TestMachineSettlementPolicyChangeRequiresAllResourcesReturned(t *testing.T) {
 	for _, kind := range []string{"unstarted-returned", "held", "settled"} {
 		t.Run(kind, func(t *testing.T) {

@@ -16,6 +16,8 @@ import (
 	loopruntime "github.com/poteto/noodle/runtime"
 )
 
+const hostRequestReplyTimeout = 60 * time.Second
+
 type hostRequestBinding struct {
 	PriorRequest           *hostAdmissionFileRef `json:"prior_request,omitempty"`
 	RequiredHostInstanceID string                `json:"required_host_instance_id"`
@@ -305,7 +307,7 @@ func callHost(ctx context.Context, req hostRequest) hostResponse {
 		return hostError("host_unavailable", err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(hostRequestReplyTimeout))
 	if requestBinding != nil && (req.Operation == "attach" || req.Operation == "once") {
 		req.ReadbackRequest, err = loopruntime.ReadSessionReadbackFile(req.RequestFile, nil)
 		if err != nil {

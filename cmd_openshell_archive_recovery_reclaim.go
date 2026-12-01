@@ -125,12 +125,40 @@ func planArchiveRecoveryReclaim(ctx context.Context, result *archiveRecoveryClea
 		observeArchiveRecoveryHostWait(ctx, result, ref, d, request)
 		return nil
 	}
+	if !observeArchiveRecoveryReclaimOffer(ctx, client, ref) {
+		observeArchiveRecoveryHostWait(ctx, result, ref, d, request)
+		return nil
+	}
 	binary := client.BinaryRef
 	result.WaitFor = ""
 	result.Next = &archiveRecoveryNext{Owner: "Noodle", Kind: "executable", Operation: archiveRecoveryReclaimOperation,
 		Executable: binary, Argv: []string{binary.Path, "openshell", "progress-maintenance", archiveRecoveryReclaimOperation,
 			"--disposition-file", ref.Path, "--expected-disposition-sha256", ref.SHA256}}
 	return nil
+}
+
+func observeArchiveRecoveryReclaimOffer(ctx context.Context, client hostTaskClientBinding, ref loopruntime.SessionReadbackFileRef) bool {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	raw, err := nativeHostRPC(ctx, client.HostDir, hostRequest{Operation: "resources"})
+	if err != nil {
+		return false
+	}
+	var observed struct {
+		Schema   int    `json:"schema"`
+		Protocol string `json:"protocol"`
+		Instance string `json:"host_instance_id"`
+		Binary   string `json:"binary_sha256"`
+		PID      int    `json:"host_pid"`
+		Shutdown *struct {
+			Requested    *bool                                         `json:"requested"`
+			Dispositions map[string]loopruntime.SessionReadbackFileRef `json:"archive_recovery_dispositions"`
+		} `json:"shutdown"`
+	}
+	return json.Unmarshal(raw, &observed) == nil && observed.Schema == 1 && observed.Protocol == hostProtocol &&
+		observed.Instance == client.Request.InstanceID && observed.Binary == client.BinaryRef.SHA256 &&
+		observed.PID == client.HostPID && observed.Shutdown != nil && observed.Shutdown.Requested != nil &&
+		(!*observed.Shutdown.Requested || observed.Shutdown.Dispositions[client.Request.ContextID] == ref)
 }
 
 func observeArchiveRecoveryHostWait(ctx context.Context, result *archiveRecoveryCleanupPlan, ref loopruntime.SessionReadbackFileRef, d archiveRecoveryCleanupDisposition, request hostRequestBinding) {
@@ -282,15 +310,20 @@ func (h *noodleHost) reclaimArchiveRecovery(ctx context.Context, req hostRequest
 		err = fmt.Errorf("original reclamation request does not match active Host task")
 	}
 	if err == nil {
-		err = verifyArchiveRecoveryLanding(archiveRecoveryCleanupPlan{
+		err = verifyArchiveRecoveryLanding(ctx, archiveRecoveryCleanupPlan{
 			Candidate: d.Candidate, LandingProof: d.LandingProof, Request: d.Request,
 			OrderID: d.OrderID, AttemptID: d.AttemptID, SessionID: d.SessionID,
 			Head: d.Head, Tree: d.Tree, OriginalReturn: "UNKNOWN",
-		})
+		}, d.Checkout)
 	}
 	if err == nil {
 		err = loopruntime.VerifySessionReadbackFiles(sources)
 	}
+	if err != nil {
+		result.Error = err.Error()
+		return result
+	}
+	localBranch, err := isArchiveRecoveryLocalBranch(d.LandingProof)
 	if err != nil {
 		result.Error = err.Error()
 		return result
@@ -302,7 +335,7 @@ func (h *noodleHost) reclaimArchiveRecovery(ctx context.Context, req hostRequest
 	}
 	observation, err := reclaimer.ReclaimArchiveRecovery(ctx, loop.ArchiveRecoveryReclamation{
 		Disposition: *req.ArchiveRecoveryDisposition, Lease: d.Lease, Checkout: d.Checkout, Hold: d.Hold,
-		Head: d.Head, Tree: d.Tree,
+		Head: d.Head, Tree: d.Tree, LocalBranch: localBranch,
 	})
 	if observation.Status != "" {
 		result.ArchiveRecoveryReclamationResult = observation

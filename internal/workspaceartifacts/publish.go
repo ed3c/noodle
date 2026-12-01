@@ -33,6 +33,7 @@ func RequireClean(ctx context.Context, target string) error {
 
 type publicationReceipt struct {
 	Phase               string `json:"phase"`
+	CommitRef           string `json:"commit_ref,omitempty"`
 	Parent              string `json:"parent"`
 	ExpectedTree        string `json:"expected_tree"`
 	ObservedHead        string `json:"observed_head"`
@@ -71,6 +72,9 @@ func PublishLocalTask(ctx context.Context, target string, baseline *Baseline, re
 	}
 	receiptPath := filepath.Join(evidence, "publish.json")
 	receipt := publicationReceipt{Phase: "validating", Parent: baseline.Head, OriginalIndexSHA256: baseline.IndexSHA256}
+	if scope != nil {
+		receipt.CommitRef = scope.CommitRef
+	}
 	if err := createPublicationReceipt(receiptPath, receipt); err != nil {
 		return "", err
 	}
@@ -128,6 +132,9 @@ func PublishLocalTask(ctx context.Context, target string, baseline *Baseline, re
 	}
 	if head != baseline.Head || index != baseline.IndexSHA256 {
 		return "", fmt.Errorf("publication target HEAD or index changed since capture")
+	}
+	if err := scope.verifyCommitRef(ctx, target, head); err != nil {
+		return "", err
 	}
 	before, beforeData, err := scanDirectory(baseline.Directory)
 	if err != nil {
@@ -239,6 +246,9 @@ func PublishLocalTask(ctx context.Context, target string, baseline *Baseline, re
 	if strings.TrimSpace(string(headBytes)) != baseline.Head {
 		return "", fmt.Errorf("publication target HEAD changed before commit")
 	}
+	if err := scope.verifyCommitRef(ctx, target, baseline.Head); err != nil {
+		return "", err
+	}
 	output, commitErr := projectGit(ctx, target, "commit", "-m", message)
 	logErr := os.WriteFile(filepath.Join(evidence, "publish-commit.log"), output, 0600)
 	if err := errors.Join(commitErr, logErr); err != nil {
@@ -253,6 +263,9 @@ func PublishLocalTask(ctx context.Context, target string, baseline *Baseline, re
 		return "", fmt.Errorf("candidate commit parent differs from original HEAD")
 	}
 	candidate = fields[0]
+	if err := scope.verifyCommitRef(ctx, target, candidate); err != nil {
+		return "", err
+	}
 	committedTree, err := git(ctx, target, nil, "rev-parse", "HEAD^{tree}")
 	if err != nil {
 		return "", err
@@ -317,6 +330,12 @@ func retainUnchanged(ctx context.Context, target string, baseline *Baseline, res
 	}
 	receipt := publicationReceipt{Phase: "unchanged", Parent: baseline.Head, ObservedHead: baseline.Head,
 		OriginalIndexSHA256: baseline.IndexSHA256, ObservedIndexSHA256: baseline.IndexSHA256}
+	if err := scope.verifyCommitRef(ctx, root, baseline.Head); err != nil {
+		return "", err
+	}
+	if scope != nil {
+		receipt.CommitRef = scope.CommitRef
+	}
 	if err := createPublicationReceipt(filepath.Join(evidence, "publish.json"), receipt); err != nil {
 		return "", err
 	}

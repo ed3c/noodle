@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"regexp"
 	"strconv"
 
 	loopruntime "github.com/poteto/noodle/runtime"
+	"github.com/poteto/noodle/worktree/archive"
 )
 
 type archiveRecoveryLandingProof struct {
@@ -20,7 +22,15 @@ type archiveRecoveryLandingProof struct {
 	Publication       loopruntime.SessionReadbackFileRef `json:"publication"`
 	LandingCheckpoint loopruntime.SessionReadbackFileRef `json:"landing_checkpoint"`
 	ProviderSnapshot  loopruntime.SessionReadbackFileRef `json:"provider_snapshot"`
+	Branch            string                             `json:"branch,omitempty"`
 	OriginalReturn    string                             `json:"original_return"`
+}
+
+type archiveRecoveryAcceptanceCondition struct {
+	Condition string                               `json:"condition"`
+	Status    string                               `json:"status"`
+	Reason    string                               `json:"reason"`
+	Evidence  []loopruntime.SessionReadbackFileRef `json:"evidence"`
 }
 
 type archiveRecoveryAppliedIdentity struct {
@@ -46,7 +56,7 @@ type archiveRecoveryPublication struct {
 	} `json:"pr"`
 }
 
-func verifyArchiveRecoveryLanding(plan archiveRecoveryCleanupPlan) error {
+func verifyArchiveRecoveryLanding(ctx context.Context, plan archiveRecoveryCleanupPlan, checkout archive.CheckoutIdentity) error {
 	directory := filepath.Dir(plan.Request.Path)
 	if plan.LandingProof.Path != filepath.Join(directory, "archive-landing-proof.json") {
 		return fmt.Errorf("archive recovery cleanup requires the original Soodles Owner Landing proof")
@@ -77,7 +87,7 @@ func verifyArchiveRecoveryLanding(plan archiveRecoveryCleanupPlan) error {
 	identity := archiveRecoveryAppliedIdentity{OrderID: plan.OrderID, AttemptID: plan.AttemptID,
 		SessionID: plan.SessionID, Head: plan.Head, Tree: plan.Tree}
 	adoption := owner.ArchiveAdoption
-	if proof.Schema != 1 || proof.Kind != "archive_recovery_landed" || proof.OriginalReturn != "UNKNOWN" ||
+	if proof.Schema != 1 || (proof.Kind != "archive_recovery_landed" && proof.Kind != loopruntime.ArchiveRecoveryLocalBranchProofKind) || proof.OriginalReturn != "UNKNOWN" ||
 		proof.NativeRequest != plan.Request || proof.Candidate != plan.Candidate ||
 		proof.TaskEnvelope.Path != filepath.Join(directory, "task-envelope.json") || adoption.Schema != 1 ||
 		adoption.OriginalReturn != "UNKNOWN" || adoption.MainSessionID == "" ||
@@ -108,18 +118,17 @@ func verifyArchiveRecoveryLanding(plan archiveRecoveryCleanupPlan) error {
 		OriginalIssue loopruntime.SessionReadbackFileRef `json:"original_issue"`
 		TaskEnvelope  loopruntime.SessionReadbackFileRef `json:"task_envelope"`
 		Review        struct {
-			Decision  string                             `json:"decision"`
-			Kind      string                             `json:"kind"`
-			Request   loopruntime.SessionReadbackFileRef `json:"request"`
-			Candidate loopruntime.SessionReadbackFileRef `json:"candidate"`
-			Reviewer  struct {
+			Disposition string                             `json:"disposition"`
+			Decision    string                             `json:"decision"`
+			Kind        string                             `json:"kind"`
+			Request     loopruntime.SessionReadbackFileRef `json:"request"`
+			Candidate   loopruntime.SessionReadbackFileRef `json:"candidate"`
+			Reviewer    struct {
 				SessionID string `json:"session_id"`
 			} `json:"reviewer"`
 			Acceptance struct {
-				Scope      string `json:"scope"`
-				Conditions []struct {
-					Status string `json:"status"`
-				} `json:"conditions"`
+				Scope      string                               `json:"scope"`
+				Conditions []archiveRecoveryAcceptanceCondition `json:"conditions"`
 			} `json:"acceptance"`
 		} `json:"review"`
 	}
@@ -137,6 +146,20 @@ func verifyArchiveRecoveryLanding(plan archiveRecoveryCleanupPlan) error {
 		if condition.Status != "PASS" {
 			return fmt.Errorf("archive recovery cleanup Main acceptance is not PASS")
 		}
+	}
+	sources := map[string]loopruntime.SessionReadbackFileRef{
+		"original_soodles_owner": ownerRef, "original_main_request": proof.Request, "original_native_request": proof.NativeRequest,
+		"archive_recovery_landing_proof": plan.LandingProof, "original_task_envelope": proof.TaskEnvelope,
+		"original_main_review": proof.Review, "original_candidate": plan.Candidate, "soodles_candidate": adoption.Candidate,
+	}
+	if proof.Kind == loopruntime.ArchiveRecoveryLocalBranchProofKind {
+		if review.OriginalIssue != (loopruntime.SessionReadbackFileRef{}) || decision.Disposition != "retain_branch" {
+			return fmt.Errorf("archive recovery local cleanup requires original Main approval to retain the branch")
+		}
+		if err = verifyArchiveRecoveryLocalBranch(ctx, proof, identity, adoption.MainSessionID, checkout, decision.Acceptance.Conditions, sources); err != nil {
+			return err
+		}
+		return loopruntime.VerifySessionReadbackFiles(sources)
 	}
 	var issue struct {
 		Number  int    `json:"number"`
@@ -162,13 +185,11 @@ func verifyArchiveRecoveryLanding(plan archiveRecoveryCleanupPlan) error {
 	if err = verifyArchiveRecoveryCloudLanding(proof, publication, issue.Number); err != nil {
 		return err
 	}
-	return loopruntime.VerifySessionReadbackFiles(map[string]loopruntime.SessionReadbackFileRef{
-		"original_soodles_owner": ownerRef, "original_main_request": proof.Request, "original_native_request": proof.NativeRequest,
-		"archive_recovery_landing_proof": plan.LandingProof, "original_task_envelope": proof.TaskEnvelope,
-		"original_main_review": proof.Review, "original_candidate": plan.Candidate,
-		"original_landing_checkpoint": proof.LandingCheckpoint, "original_provider_snapshot": proof.ProviderSnapshot,
-		"original_publication": proof.Publication, "original_issue": review.OriginalIssue, "soodles_candidate": adoption.Candidate,
-	})
+	sources["original_landing_checkpoint"] = proof.LandingCheckpoint
+	sources["original_provider_snapshot"] = proof.ProviderSnapshot
+	sources["original_publication"] = proof.Publication
+	sources["original_issue"] = review.OriginalIssue
+	return loopruntime.VerifySessionReadbackFiles(sources)
 }
 
 func readArchiveRecoveryPublication(ref loopruntime.SessionReadbackFileRef) (archiveRecoveryPublication, error) {

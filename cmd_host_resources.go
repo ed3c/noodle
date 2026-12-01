@@ -54,6 +54,13 @@ func (h *noodleHost) resources() any {
 	if h.shutdown != nil {
 		shutdown["pending_finalizations"] = h.shutdown.pending
 		shutdown["diagnostic"] = h.shutdown.diagnostic
+		if len(h.shutdown.archives) > 0 {
+			archives := make(map[string]any, len(h.shutdown.archives))
+			for contextID, held := range h.shutdown.archives {
+				archives[contextID] = held.ArchiveRecoveryDisposition
+			}
+			shutdown["archive_recovery_dispositions"] = archives
+		}
 	}
 	admission := h.admissionDiagnostic()
 	result := map[string]any{"admission": admission, "shutdown": shutdown, "host_root": h.controlRoot(), "host_dir": h.dir, "safe_host_switch": hostCapabilities(runtime.GOOS)["safe_host_switch"], "rolling_host_version": h.rollingVersion(), "rolling_error": h.rollingError(), "binary_path": h.binaryPath, "binary_sha256": h.binarySHA, "residents": residents, "schema": 1, "protocol": hostProtocol, "host_pid": os.Getpid(), "host_instance_id": h.instanceID, "contexts": len(h.contexts), "web_url": h.webURL, "resources": h.budget.Snapshot()}

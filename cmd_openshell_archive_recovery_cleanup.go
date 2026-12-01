@@ -49,7 +49,7 @@ type archiveRecoveryCleanupPlan struct {
 
 func newArchiveRecoveryCleanupCmd(reserve bool) *cobra.Command {
 	var candidate, candidateSHA, landing, landingSHA, dispositionSHA string
-	name, description := "plan-workspace-capture-cleanup", "Qualify the original recovered candidate for post-Landing resource cleanup"
+	name, description := "plan-workspace-capture-cleanup", "Qualify the original recovered candidate for resource cleanup after Owner acceptance"
 	if reserve {
 		name, description = archiveRecoveryCleanupReserveOperation, "Record the exact original archive cleanup disposition without resource effects"
 	}
@@ -76,7 +76,7 @@ func newArchiveRecoveryCleanupCmd(reserve bool) *cobra.Command {
 		}
 		retained := false
 		if landing != "" {
-			retained, err = readReservedArchiveRecoveryCleanup(&result, dispositionSHA)
+			retained, err = readReservedArchiveRecoveryCleanup(ctx, &result, dispositionSHA)
 			if err != nil {
 				return err
 			}
@@ -95,7 +95,7 @@ func newArchiveRecoveryCleanupCmd(reserve bool) *cobra.Command {
 	}}
 	cmd.Flags().StringVar(&candidate, "candidate-file", "", "Original Noodle archive-recovery-candidate.json")
 	cmd.Flags().StringVar(&candidateSHA, "expected-candidate-sha256", "", "Exact original candidate digest")
-	cmd.Flags().StringVar(&landing, "landing-proof-file", "", "Original Soodles Owner-confirmed Cloud Landing proof")
+	cmd.Flags().StringVar(&landing, "landing-proof-file", "", "Original Soodles Owner acceptance proof")
 	cmd.Flags().StringVar(&landingSHA, "expected-landing-proof-sha256", "", "Exact original Landing proof digest")
 	_ = cmd.MarkFlagRequired("candidate-file")
 	_ = cmd.MarkFlagRequired("expected-candidate-sha256")
@@ -108,7 +108,7 @@ func newArchiveRecoveryCleanupCmd(reserve bool) *cobra.Command {
 	return cmd
 }
 
-func readReservedArchiveRecoveryCleanup(result *archiveRecoveryCleanupPlan, expected string) (bool, error) {
+func readReservedArchiveRecoveryCleanup(ctx context.Context, result *archiveRecoveryCleanupPlan, expected string) (bool, error) {
 	path := filepath.Join(filepath.Dir(result.Candidate.Path), archiveRecoveryCleanupDispositionFile)
 	ref, err := loopruntime.ReadSessionReadbackFile(path, nil)
 	if os.IsNotExist(err) {
@@ -129,7 +129,7 @@ func readReservedArchiveRecoveryCleanup(result *archiveRecoveryCleanupPlan, expe
 	result.NativeAttemptID, result.SandboxID, result.MainProcessInstanceID = d.NativeAttemptID, d.SandboxID, d.MainProcessInstanceID
 	result.Head, result.Tree = d.Head, d.Tree
 	result.Status, result.Disposition, result.DispositionSHA256 = "archive_recovery_cleanup_verified", &ref, ref.SHA256
-	if err = verifyArchiveRecoveryLanding(*result); err != nil {
+	if err = verifyArchiveRecoveryLanding(ctx, *result, d.Checkout); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -183,12 +183,6 @@ func inspectArchiveRecoveryCleanup(ctx context.Context, result *archiveRecoveryC
 	result.NativeAttemptID, result.SandboxID, result.MainProcessInstanceID = capture.NativeAttemptID, capture.SandboxID, capture.MainProcessInstanceID
 	result.Head, result.Tree = native.Head, native.Tree
 	result.Status, result.WaitFor = "archive_recovery_cleanup_waiting", "original_archive_recovery_landing"
-	if result.LandingProof.Path != "" {
-		if err = verifyArchiveRecoveryLanding(*result); err != nil {
-			return err
-		}
-		result.Status = "archive_recovery_cleanup_verified"
-	}
 	freshHold, err := archiveRecoveryPaused(runtimeDir)
 	if err != nil || freshHold != hold {
 		return fmt.Errorf("archive recovery cleanup original pause changed: %v", err)
@@ -218,6 +212,10 @@ func inspectArchiveRecoveryCleanup(ctx context.Context, result *archiveRecoveryC
 		checkout.Registration != subject.Custody.GitAdmin || checkout.Ref != "refs/heads/"+subject.Attempt.WorktreeName {
 		return fmt.Errorf("archive recovery cleanup exact checkout incarnation or candidate differs")
 	}
+	if err = verifyArchiveRecoveryLanding(ctx, *result, checkout); err != nil {
+		return err
+	}
+	result.Status = "archive_recovery_cleanup_verified"
 	disposition := newArchiveRecoveryCleanupDisposition(*result, p, hold, checkout, lease)
 	return archiveRecoveryCleanupContinue(p.SessionDirectory, result, disposition, cleanupExpected)
 }

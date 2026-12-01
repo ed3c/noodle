@@ -105,7 +105,7 @@ func readArchiveRecoveryExitOwner(scope archiveRecoveryCleanupDisposition, reque
 	return owner, pool, generation, nil
 }
 
-func readVerifiedArchiveRecoveryFence(ref loopruntime.SessionReadbackFileRef, in archiveRecoveryExitInputs) (*archiveRecoveryHostExitFence, error) {
+func readVerifiedArchiveRecoveryFence(ctx context.Context, ref loopruntime.SessionReadbackFileRef, in archiveRecoveryExitInputs) (*archiveRecoveryHostExitFence, error) {
 	scope, request, runtimeDir, custodyRoot, capture, profile := in.scope, in.request, in.runtimeDir, in.custodyRoot, in.capture, in.profile
 	custodyPath := filepath.Join(custodyRoot, "owner.json")
 	owner, pool, generation, err := readArchiveRecoveryExitOwner(scope, request)
@@ -138,9 +138,9 @@ func readVerifiedArchiveRecoveryFence(ref loopruntime.SessionReadbackFileRef, in
 	for role, source := range owner.Sources {
 		sources[role] = source
 	}
-	if err = verifyArchiveRecoveryLanding(archiveRecoveryCleanupPlan{Candidate: scope.Candidate, LandingProof: scope.LandingProof,
+	if err = verifyArchiveRecoveryLanding(ctx, archiveRecoveryCleanupPlan{Candidate: scope.Candidate, LandingProof: scope.LandingProof,
 		Request: scope.Request, OrderID: scope.OrderID, AttemptID: scope.AttemptID, SessionID: scope.SessionID,
-		Head: scope.Head, Tree: scope.Tree, OriginalReturn: "UNKNOWN"}); err != nil {
+		Head: scope.Head, Tree: scope.Tree, OriginalReturn: "UNKNOWN"}, scope.Checkout); err != nil {
 		return nil, err
 	}
 	if err = loopruntime.VerifySessionReadbackFiles(sources); err != nil {
@@ -156,7 +156,7 @@ func withOriginalArchiveHostExitFence(ctx context.Context, ref loopruntime.Sessi
 		return err
 	}
 	return withArchiveRecoveryExitLocks(ctx, in.request.HostDir, in.runtimeDir, in.session, in.custodyRoot, func(custodyLock *lockfile.Lock) error {
-		fence, err := readVerifiedArchiveRecoveryFence(ref, in)
+		fence, err := readVerifiedArchiveRecoveryFence(ctx, ref, in)
 		if err != nil {
 			return err
 		}

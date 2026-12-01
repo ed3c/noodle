@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -25,6 +26,7 @@ type ArchiveRecoveryReclamation struct {
 	Checkout    archive.CheckoutIdentity
 	Hold        loopruntime.ArchiveRecoveryDispatchHold
 	Head, Tree  string
+	LocalBranch bool
 }
 
 type ArchiveRecoveryReclamationResult struct {
@@ -184,6 +186,90 @@ func sealArchiveRecoveryReclamation(result *ArchiveRecoveryReclamationResult, sc
 	}
 	result.Status = "archive_recovery_reclaimed"
 	result.Reclamation, result.Checkout = &ref, &record.Checkout
+	return nil
+}
+
+// A local archive receipt settles the resource lifetime while retaining the
+// original unknown return. The same Loop can then finish its paused context.
+func (l *Loop) cleanupSettledLocalArchive(expected *loopruntime.SessionReadbackFileRef, apply bool) error {
+	if len(l.config.Runtime.AdmittedOrders) != 1 || l.deps.Admission == nil {
+		return ErrReleaseBusy
+	}
+	orderID := l.config.Runtime.AdmittedOrders[0]
+	order, ok := l.canonical.Orders[orderID]
+	if !ok || len(order.Stages) != 1 {
+		return ErrReleaseBusy
+	}
+	stage := order.Stages[0]
+	if !l.isAdmittedLocalTask(order, stage) || stage.Runtime != "openshell" || len(stage.Attempts) == 0 {
+		return ErrReleaseBusy
+	}
+	attempt := stage.Attempts[len(stage.Attempts)-1]
+	if !cleanupSessionName(attempt.SessionID) {
+		return ErrReleaseBusy
+	}
+	session := filepath.Join(l.runtimeDir, "sessions", attempt.SessionID)
+	if _, err := os.Lstat(filepath.Join(session, ArchiveRecoveryReclamationFile)); os.IsNotExist(err) {
+		return ErrReleaseBusy
+	} else if err != nil {
+		return err
+	}
+	_, ack, controlLockPath := l.controlPaths()
+	lock, err := lockfile.TryLock(controlLockPath)
+	if err != nil {
+		var busy *lockfile.AlreadyLockedError
+		if errors.As(err, &busy) {
+			return ErrReleaseBusy
+		}
+		return err
+	}
+	defer lock.Close()
+	var disposition struct {
+		Landing loopruntime.SessionReadbackFileRef      `json:"landing_proof"`
+		Hold    loopruntime.ArchiveRecoveryDispatchHold `json:"hold"`
+		Lease   admission.MachineSessionLease           `json:"lease"`
+	}
+	ref, err := loopruntime.ReadSessionReadbackFile(filepath.Join(session, "archive-recovery-cleanup-disposition.json"), &disposition)
+	if err != nil {
+		return err
+	}
+	if expected != nil && ref != *expected {
+		return fmt.Errorf("original shutdown archive disposition changed")
+	}
+	var proof struct {
+		Kind string `json:"kind"`
+	}
+	proofRef, err := loopruntime.ReadSessionReadbackFile(disposition.Landing.Path, &proof)
+	if err != nil || proofRef != disposition.Landing {
+		return fmt.Errorf("original archive cleanup authority differs: %v", err)
+	}
+	if proof.Kind != loopruntime.ArchiveRecoveryLocalBranchProofKind {
+		return ErrReleaseBusy
+	}
+	project, err := canonicalDirectory(l.projectDir)
+	bound := disposition.Lease.Binding
+	if err != nil || bound == nil || bound.ContextID != l.deps.AdmissionContext || bound.ProjectDir != project ||
+		bound.OrderID != orderID || bound.AttemptID != attempt.AttemptID || bound.SessionID != attempt.SessionID ||
+		bound.StageIndex != stage.StageIndex || bound.RetryCount != len(stage.Attempts)-1 || bound.Runtime != stage.Runtime ||
+		disposition.Hold.Acknowledgements.Path != ack {
+		return fmt.Errorf("settled local archive differs from the original paused Loop")
+	}
+	settlement, err := l.deps.Admission.ReadArchiveRecoverySettlement(disposition.Lease, admission.MachineSettlementFile(ref))
+	if err != nil {
+		return err
+	}
+	if settlement == nil {
+		return ErrReleaseBusy
+	}
+	if _, err = ReadArchiveRecoveryReclamation(ref, disposition.Lease, settlement); err != nil {
+		return err
+	}
+	if err = loopruntime.VerifySessionReadbackFiles(map[string]loopruntime.SessionReadbackFileRef{"original_pause": disposition.Hold.Acknowledgements}); err != nil {
+		return err
+	}
+	if apply {
+		return l.releaseIfQuiescent()
+	}
 	return nil
 }
 
@@ -399,6 +485,12 @@ func (l *Loop) reclaimArchiveRecovery(ctx context.Context, scope ArchiveRecovery
 	if !ok {
 		return result, fmt.Errorf("original archive recovery runtime owner is unavailable")
 	}
+	policy := *l.deps.CheckoutArchivePolicy
+	if scope.LocalBranch {
+		if err = archiveRecoveryLocalCheckoutPolicy(policy); err != nil {
+			return result, err
+		}
+	}
 	if cook != nil {
 		if permit != nil {
 			if err = runtime.ReleaseArchiveRecoveryHandle(ctx, scope.Disposition); err != nil {
@@ -419,7 +511,6 @@ func (l *Loop) reclaimArchiveRecovery(ctx context.Context, scope ArchiveRecovery
 		}
 	}
 	operation := "archive-recovery-checkout/" + scope.Disposition.SHA256
-	policy := *l.deps.CheckoutArchivePolicy
 	// After native removal only the original archive packet may prove absence;
 	// do not try to recreate the checkout or an earlier lifecycle observation.
 	_, statErr := os.Lstat(scope.Checkout.Path)
@@ -444,7 +535,7 @@ func (l *Loop) reclaimArchiveRecovery(ctx context.Context, scope ArchiveRecovery
 		result.WorkerDrain = &drain
 	}
 	expected := worktree.CheckoutCandidate{Head: scope.Head, Tree: scope.Tree, Branch: scope.Checkout.Ref}
-	if err = app.ReclaimArchiveCheckout(ctx, current.WorktreeName, operation, expected, policy, scope.Checkout); err != nil {
+	if err = app.ReclaimArchiveCheckout(ctx, current.WorktreeName, operation, expected, policy, scope.Checkout, scope.LocalBranch); err != nil {
 		return result, err
 	}
 	packet, err := archive.ReadCheckoutPacket(policy, operation)
@@ -463,6 +554,22 @@ func (l *Loop) reclaimArchiveRecovery(ctx context.Context, scope ArchiveRecovery
 	result.VM = &vm
 	err = finalizeArchiveRecoveryReclamation(&result, l.deps.Admission, scope, operation, checkout, vm)
 	return result, err
+}
+
+func archiveRecoveryLocalCheckoutPolicy(policy archive.FileRef) error {
+	ref := loopruntime.SessionReadbackFileRef(policy)
+	sources := map[string]loopruntime.SessionReadbackFileRef{"original_checkout_archive_policy": ref}
+	if err := loopruntime.VerifySessionReadbackFiles(sources); err != nil {
+		return err
+	}
+	cfg, err := archive.LoadConfig(policy.Path)
+	if err != nil {
+		return err
+	}
+	if cfg.Worktrunk == nil {
+		return fmt.Errorf("local archive checkout removal requires the original pinned Worktrunk policy")
+	}
+	return loopruntime.VerifySessionReadbackFiles(sources)
 }
 
 func archiveRecoveryWorkerDrain(disposition loopruntime.SessionReadbackFileRef, lease admission.MachineSessionLease) archiveRecoveryWorkerDrainReceipt {

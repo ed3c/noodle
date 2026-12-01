@@ -72,6 +72,8 @@ func TestNativeFrontendPinsCapabilitiesAndRunningWorker(t *testing.T) {
 		{[]string{"host", "task", "review-capabilities"}, false, "ORIGINAL_BINARY"},
 		{[]string{"host", "task", "session-readback"}, false, "ORIGINAL_BINARY"},
 		{[]string{"host", "task", "source-auth-plan"}, false, "ORIGINAL_BINARY"},
+		{[]string{"host", "--project-dir=/project", "ensure", "--help"}, false, "ORIGINAL_BINARY"},
+		{[]string{"version", "--", "host", "ensure"}, false, "SELECTED_BINARY"},
 		{[]string{"version"}, false, "SELECTED_BINARY"},
 		{[]string{"version"}, true, "ORIGINAL_BINARY"},
 	} {
@@ -93,7 +95,7 @@ func TestNativeFrontendPinsCapabilitiesAndRunningWorker(t *testing.T) {
 	}
 }
 
-func TestNativeFrontendKeepsOriginalMaintenanceAvailableWithoutSelectedGeneration(t *testing.T) {
+func TestNativeFrontendKeepsBoundCommandsAvailableWithoutSelectedGeneration(t *testing.T) {
 	root := t.TempDir()
 	if err := updateHostPool(root, func(p *hostPool) error { p.Active = ""; return nil }); err != nil {
 		t.Fatal(err)
@@ -108,6 +110,7 @@ func TestNativeFrontendKeepsOriginalMaintenanceAvailableWithoutSelectedGeneratio
 	}{
 		{[]string{"host", "maintenance", "--status"}, true},
 		{[]string{"host", "maintenance", "operator-plan"}, true},
+		{[]string{"--project-dir", "/project", "host", "ensure", "--goal-file", "/goal.json", "--new-host", "--request-file", "/operation.json"}, true},
 		{[]string{"version"}, false},
 		{[]string{"host", "task", "enter"}, false},
 	} {
@@ -122,7 +125,7 @@ func TestNativeFrontendKeepsOriginalMaintenanceAvailableWithoutSelectedGeneratio
 		out, err := cmd.CombinedOutput()
 		if tc.allowed {
 			if err != nil || strings.TrimSpace(string(out)) != "ORIGINAL_BINARY" {
-				t.Fatalf("maintenance recovery blocked: %v %s %v", tc.args, out, err)
+				t.Fatalf("bound command blocked: %v %s %v", tc.args, out, err)
 			}
 		} else if err == nil || !strings.Contains(string(out), "selected Host version is unresolved") {
 			t.Fatalf("ordinary command bypassed unresolved pool: %v %s %v", tc.args, out, err)

@@ -159,7 +159,7 @@ func newHostCmd(app *App) *cobra.Command {
 	cmd.AddCommand(newHostRebuildCmd())
 	cmd.AddCommand(newHostCleanupCmd(app))
 	cmd.AddCommand(newHostRejectedReviewHandoffCmd(app))
-	cmd.AddCommand(newHostEmptyRetirementCmd())
+	cmd.AddCommand(newHostEmptyRetirementCmd(), newHostCompletedRetirementCmd(), newHostControlRetirementCmd())
 	cmd.AddCommand(newHostRecoverCmd(app))
 	cmd.AddCommand(newHostViewsCmd())
 	cmd.AddCommand(newHostContextsCmd())
@@ -171,7 +171,7 @@ func newHostCmd(app *App) *cobra.Command {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"schema_version": 1, "local_task_review_recovery": true, "candidate_bound_merge": true, "local_task_merge_recovery": true, "local_task_completion_recovery": true, "local_task_completion_recovery_version": 2, "local_task_roles": 1, "local_task_directory_scope": 1, "openshell_local_task_review": 1, "openshell_instruction_materialization": 1, "openshell_role_tool_payload": 1, "openshell_saved_progress_attempt": 1, "local_task_worktree_custody": 1, "openshell_progress_maintenance": 1})
 	}})
 	task.AddCommand(newHostSessionReadbackCmd(app), newHostSavedProgressCmd(app, false), newHostSavedProgressCmd(app, true))
-	task.AddCommand(newHostCandidateReadbackCmd(), newHostSourceAuthPlanCmd())
+	task.AddCommand(newHostCandidateReadbackCmd(), newHostSourceAuthPlanCmd(), newHostSettledStatusCmd(app))
 	cmd.AddCommand(task)
 	cmd.AddCommand(&cobra.Command{Use: "capabilities", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(hostCapabilities(runtime.GOOS))
@@ -248,7 +248,7 @@ func hostCapabilities(platform string) map[string]any {
 	if platform == "darwin" && procx.NativeFixtureControlAvailable() {
 		sourceService = 1
 	}
-	return map[string]any{"schema": 1, "protocol": hostProtocol, "stateless_fixture_recovery": 1, "resident_request_binding": 1, "restricted_host_maintenance": 1, "existing_instance_admission": 1, "unaccepted_admission_transfer_readback": 1, "native_consumer_leases": 1, "native_consumer_worktrees": 1, "shared_service_adapter": "stateless_fixtures_only", "completed_context_cleanup": 1, "external_task_config": 1, "resident_force_after_grace": force, "local_task_interrupt_custody": 1, "codex_native_runtime": force, "safe_host_switch": 0, "rolling_host_version": rolling, "shared_worker_quota": rolling, "openshell_pool_owner": rolling, "openshell_custody_version": 5, "openshell_session_readback_observer": sourceService, "openshell_rejected_review_handoff_readback": sourceService, "openshell_rejected_review_handoff_release": sourceService, "openshell_rejected_review_handoff_adoption": sourceService, "openshell_session_archive_streams": 1, "source_service_restore": sourceService, "source_service_upgrade": sourceService, "openshell_custody_versions": []int{4, 5, 6, 7}, "openshell_credential_delivery": 1, "gateway_host_handover": 1, "gateway_custody_release": 3, "worker_admission_policy": admission.WorkerAdmissionPolicy, "machine_worker_admission": 1, "machine_admission_policy": admission.MachineAdmissionPolicy, "machine_native_sample": machineMonitor, "machine_filesystem_sample": rolling, "machine_pre_control_admission": 1, "machine_preparation_observation_window_seconds": int(admission.MaxPreparationObservationWindow / time.Second), "machine_gc_release": 1, "machine_safe_pause": 0, "local_task_branch_retention": 1, "offline_original_request_readback": 1}
+	return map[string]any{"schema": 1, "protocol": hostProtocol, "stateless_fixture_recovery": 1, "resident_request_binding": 1, "restricted_host_maintenance": 1, "existing_instance_admission": 1, "unaccepted_admission_transfer_readback": 1, "native_consumer_leases": 1, "native_consumer_worktrees": 1, "shared_service_adapter": "stateless_fixtures_only", "completed_context_cleanup": 1, "completed_host_retirement": rolling, "settled_request_readback": rolling, "external_task_config": 1, "resident_force_after_grace": force, "local_task_interrupt_custody": 1, "codex_native_runtime": force, "safe_host_switch": 0, "rolling_host_version": rolling, "shared_worker_quota": rolling, "openshell_pool_owner": rolling, "openshell_custody_version": 5, "openshell_session_readback_observer": sourceService, "openshell_rejected_review_handoff_readback": sourceService, "openshell_rejected_review_handoff_release": sourceService, "openshell_rejected_review_handoff_adoption": sourceService, "openshell_session_archive_streams": 1, "source_service_restore": sourceService, "source_service_upgrade": sourceService, "openshell_custody_versions": []int{4, 5, 6, 7}, "openshell_credential_delivery": 1, "gateway_host_handover": 1, "gateway_custody_release": 3, "worker_admission_policy": admission.WorkerAdmissionPolicy, "machine_worker_admission": 1, "machine_admission_policy": admission.MachineAdmissionPolicy, "machine_native_sample": machineMonitor, "machine_filesystem_sample": rolling, "machine_pre_control_admission": 1, "machine_preparation_observation_window_seconds": int(admission.MaxPreparationObservationWindow / time.Second), "machine_gc_release": 1, "machine_safe_pause": 0, "local_task_branch_retention": 1, "offline_original_request_readback": 1, "openshell_archive_recovery_local_branch_cleanup": rolling}
 }
 
 func hostDirectory() (string, error) {
@@ -534,6 +534,11 @@ func serveHostWithSampler(shutdownRequested context.Context, sampler admission.S
 	}()
 	shutdownSignal := shutdownRequested.Done()
 	var finalized <-chan hostShutdownResult
+	beginShutdown := func() {
+		h.beginShutdown(ctx)
+		shutdownSignal = nil
+		finalized = h.shutdown.results
+	}
 	switchTick := time.NewTicker(time.Second)
 	defer switchTick.Stop()
 	for {
@@ -550,9 +555,7 @@ func serveHostWithSampler(shutdownRequested context.Context, sampler admission.S
 		}
 		select {
 		case <-shutdownSignal:
-			h.beginShutdown(ctx)
-			shutdownSignal = nil
-			finalized = h.shutdown.results
+			beginShutdown()
 		case result := <-finalized:
 			h.applyShutdownResult(result)
 		case <-switchTick.C:
@@ -586,6 +589,9 @@ func serveHostWithSampler(shutdownRequested context.Context, sampler admission.S
 				}
 			}
 		case call := <-calls:
+			if shutdownSignal != nil && shutdownRequested.Err() != nil {
+				beginShutdown()
+			}
 			if h.sourceService != nil {
 				switch call.request.Operation {
 				case "source_service_readback":

@@ -9,6 +9,7 @@ import (
 
 	"github.com/poteto/noodle/internal/admission"
 	loopruntime "github.com/poteto/noodle/runtime"
+	"github.com/poteto/noodle/worktree/archive"
 )
 
 func TestArchiveRecoveryCleanupRequiresSameOwnerLanding(t *testing.T) {
@@ -116,7 +117,7 @@ func TestArchiveRecoveryCleanupRequiresSameOwnerLanding(t *testing.T) {
 			if test.name == "provider snapshot later replaced" {
 				write("provider-snapshot.json", map[string]any{"fake": true})
 			}
-			err = verifyArchiveRecoveryLanding(plan)
+			err = verifyArchiveRecoveryLanding(t.Context(), plan, archive.CheckoutIdentity{})
 			if test.refusal != "" && (err == nil || !strings.Contains(err.Error(), test.refusal)) {
 				t.Fatalf("expected %q, got %v", test.refusal, err)
 			}

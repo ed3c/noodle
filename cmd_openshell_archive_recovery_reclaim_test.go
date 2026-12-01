@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/poteto/noodle/internal/admission"
@@ -69,6 +70,24 @@ func TestArchiveRecoveryReclamationAdvertisesOnlyTheCurrentResident(t *testing.T
 		t.Fatal(err)
 	}
 	defer listener.Close()
+	var offer atomic.Value
+	offer.Store(map[string]any{"requested": false})
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			var request hostRequest
+			if json.NewDecoder(conn).Decode(&request) == nil && request.Operation == "resources" {
+				_ = json.NewEncoder(conn).Encode(map[string]any{
+					"schema": 1, "protocol": hostProtocol, "host_instance_id": req.InstanceID, "host_pid": os.Getpid(),
+					"binary_sha256": req.BinarySHA256, "shutdown": offer.Load(),
+				})
+			}
+			_ = conn.Close()
+		}
+	}()
 	matching := archiveRecoveryCleanupPlan{Disposition: &disposition, Effects: []string{}}
 	if err = planArchiveRecoveryReclaim(t.Context(), &matching); err != nil {
 		t.Fatal(err)
@@ -78,6 +97,20 @@ func TestArchiveRecoveryReclamationAdvertisesOnlyTheCurrentResident(t *testing.T
 			!reflect.DeepEqual(matching.Next.Argv[3:], []string{archiveRecoveryReclaimOperation,
 				"--disposition-file", path, "--expected-disposition-sha256", disposition.SHA256}) {
 			t.Fatalf("exact current actor has no reclamation continuation: %+v", matching)
+		}
+		for _, mayReclaim := range []bool{true, false} {
+			pending := map[string]loopruntime.SessionReadbackFileRef{}
+			if mayReclaim {
+				pending[req.ContextID] = disposition
+			}
+			offer.Store(map[string]any{"requested": true, "archive_recovery_dispositions": pending})
+			plan := archiveRecoveryCleanupPlan{Disposition: &disposition, Effects: []string{}}
+			if err = planArchiveRecoveryReclaim(t.Context(), &plan); err != nil || (plan.Next != nil) != mayReclaim {
+				t.Fatalf("shutdown reclaim offer allowed=%v: %+v %v", mayReclaim, plan, err)
+			}
+			if !mayReclaim && plan.WaitFor != "original_archive_recovery_host_handoff" {
+				t.Fatalf("consumed shutdown disposition lost its original wait: %+v", plan)
+			}
 		}
 	} else if matching.Next != nil || matching.WaitFor != "original_archive_recovery_host_handoff" {
 		t.Fatalf("resident without native identity readback yielded a mutation: %+v", matching)

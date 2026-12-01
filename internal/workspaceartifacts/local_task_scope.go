@@ -12,9 +12,25 @@ import (
 // LocalTaskScope is the original Host's local-task publication boundary.
 type LocalTaskScope struct {
 	IntegrationBranch  string
+	CommitRef          string
 	WritePaths         []string
 	PriorCandidateHead string
 	RoleWritePaths     []string
+}
+
+func (scope *LocalTaskScope) verifyCommitRef(ctx context.Context, target, head string) error {
+	if scope == nil || scope.CommitRef == "" {
+		return nil
+	}
+	ref, err := git(ctx, target, nil, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil || strings.TrimSpace(string(ref)) != scope.CommitRef {
+		return fmt.Errorf("worker checkout is not on its admitted commit branch")
+	}
+	raw, err := git(ctx, target, nil, "rev-parse", "--verify", scope.CommitRef+"^{commit}")
+	if err != nil || strings.TrimSpace(string(raw)) != head {
+		return fmt.Errorf("admitted worker branch does not contain the expected commit")
+	}
+	return nil
 }
 
 func LocalTaskSafePath(name string) bool {

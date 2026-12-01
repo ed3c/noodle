@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -163,7 +164,28 @@ func planHostCheckoutArchive(ctx context.Context, e *execution.Context, base str
 	}
 	key := hostDigest([]byte(base))
 	plan.Config = archive.Config{Roots: []string{base}, ArchiveRoot: filepath.Join(root, "archive"), BlobRoot: filepath.Join(root, "blobs"), StateDir: filepath.Join(root, "owners", key), Codec: codec.Path, MaxItems: 1, ItemTimeoutSeconds: 120}
-	plan.Path = filepath.Join(root, "policies", key+".json")
+	policyKey := key
+	wt := e.Command(ctx, e.Root(), "wt")
+	if wt.Err != nil && !errors.Is(wt.Err, exec.ErrNotFound) {
+		return hostArchivePlan{}, fmt.Errorf("original Worktrunk executable is unavailable: %w", wt.Err)
+	}
+	if wt.Err == nil {
+		tool, err := filepath.EvalSymlinks(wt.Path)
+		if err != nil {
+			return hostArchivePlan{}, fmt.Errorf("resolve original Worktrunk executable: %w", err)
+		}
+		info, err := os.Stat(tool)
+		if err != nil || !info.Mode().IsRegular() {
+			return hostArchivePlan{}, errors.Join(errors.New("original Worktrunk executable must be a regular file"), err)
+		}
+		digest, err := archive.FileHash(tool)
+		if err != nil {
+			return hostArchivePlan{}, fmt.Errorf("read original Worktrunk executable: %w", err)
+		}
+		plan.Config.Worktrunk = &archive.FileRef{Path: tool, SHA256: digest}
+		policyKey += "-" + hostDigest([]byte(tool+"\x00"+digest))
+	}
+	plan.Path = filepath.Join(root, "policies", policyKey+".json")
 	return plan, nil
 }
 

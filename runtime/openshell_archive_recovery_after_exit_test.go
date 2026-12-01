@@ -225,7 +225,7 @@ func archiveRecoveryTestCheckout(t *testing.T, root string) (archive.CheckoutRec
 	app, identity, tree, selection := prepareArchiveRecoveryTestCheckout(t, root, filepath.Join(root, "repo"))
 	const operation = "archive-recovery-checkout/original"
 	if err := app.ReclaimArchiveCheckout(t.Context(), filepath.Base(identity.Path), operation, worktree.CheckoutCandidate{Head: identity.Head,
-		Tree: tree, Branch: identity.Ref}, selection, identity); err != nil {
+		Tree: tree, Branch: identity.Ref}, selection, identity, false); err != nil {
 		t.Fatal(err)
 	}
 	packet, err := archive.ReadCheckoutPacket(selection, operation)

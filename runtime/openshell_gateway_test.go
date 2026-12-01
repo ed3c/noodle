@@ -70,6 +70,7 @@ type managedChildConfig struct {
 	ServerKey              []byte
 	ClientCA               []byte
 	CompletionMutationRoot string
+	ResidentDirectory      string
 }
 
 type completionGetMutation struct {
@@ -219,7 +220,11 @@ func TestManagedOpenShellGatewayChild(t *testing.T) {
 	ca.AddCert(client)
 	// Read the original durable record; the parent may already have published
 	// running by the time this executable gets scheduled.
-	rows, err := os.ReadFile(filepath.Join(root, "residents.json"))
+	residentDirectory := cfg.ResidentDirectory
+	if residentDirectory == "" {
+		residentDirectory = root
+	}
+	rows, err := os.ReadFile(filepath.Join(residentDirectory, "residents.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

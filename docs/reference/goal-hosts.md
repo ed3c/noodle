@@ -14,6 +14,7 @@ noodle host ensure --goal-file /absolute/original/goal.json
 
 `template` 保存已安裝 profile 及其相依來源摘要。新 Host 使用該 template；來源變更會被拒絕。
 `ensure --profile /absolute/profile.json` 可明確選擇 template override。已有 selection 時，不同 override 會被拒絕。
+`ensure` 由呼叫的 Noodle binary 準備或讀回原 Goal Host。它依該 Goal 的 selection 核對 Host 世代、執行檔與 admission 政策。
 `ensure` 初次準備隔離 profile 並啟動 Host。後續呼叫讀回原 selection；建立效果未知時返回 `unknown`，不重播啟動。
 
 ```sh
