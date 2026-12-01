@@ -246,6 +246,10 @@ func (o *OpenShellGateway) Acquire(ctx context.Context, contextID string) (*Open
 // Called only with owner.mu held. This retains the original once-start and
 // child-handle protocol without deciding worker or Source native readiness.
 func (o *OpenShellGateway) acquireResidentLocked(ctx context.Context, contextID string) (bool, error) {
+	return o.acquireResidentWithOfferLocked(ctx, contextID, nil)
+}
+
+func (o *OpenShellGateway) acquireResidentWithOfferLocked(ctx context.Context, contextID string, beforeStart func() error) (bool, error) {
 	if o.closed {
 		return false, fmt.Errorf("openshell gateway owner closed")
 	}
@@ -271,7 +275,16 @@ func (o *OpenShellGateway) acquireResidentLocked(ctx context.Context, contextID 
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	v, err := o.residents.AcquireGuarded(o.spec.Resident, contextID, o.budget, o.guard)
+	var offer func() error
+	if beforeStart != nil {
+		offer = func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return beforeStart()
+		}
+	}
+	v, err := o.residents.AcquireGuardedWithStartOffer(o.spec.Resident, contextID, o.budget, o.guard, offer)
 	if err != nil {
 		if v.ID != "" {
 			o.attempted = true

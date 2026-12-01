@@ -45,6 +45,62 @@ func guardResidentFixture(t *testing.T) (*Residents, *Budget, ResidentSpec) {
 	return r, b, spec
 }
 
+func TestResidentStartOfferWaitsForQuotaAndPrecedesStartIntent(t *testing.T) {
+	r, budget, spec := guardResidentFixture(t)
+	guard, err := NewResidentGuard("archive-maintenance", time.Second, func(context.Context) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("test offer record refused")
+	offerPath := filepath.Join(spec.Directory, "start-offer")
+	calls := 0
+	persist := false
+	offer := func() error {
+		calls++
+		if budget.Snapshot().Allocations != 1 {
+			return errors.New("resident quota was not yet reserved")
+		}
+		if _, err := os.Stat(r.path); !os.IsNotExist(err) {
+			return errors.New("resident start intent preceded its offer")
+		}
+		if !persist {
+			return refused
+		}
+		return os.WriteFile(offerPath, []byte("one-shot"), 0600)
+	}
+	start := func() (Resident, error) {
+		return r.AcquireGuardedWithStartOffer(spec, "a", budget, guard, offer)
+	}
+
+	budget.SetUnresolvedResidents(1)
+	if resident, err := start(); !errors.Is(err, ErrDeferred) || resident.ID != "" || calls != 0 {
+		t.Fatalf("deferred quota consumed the resident offer: %+v %v calls=%d", resident, err, calls)
+	}
+	budget.SetUnresolvedResidents(0)
+	if resident, err := start(); !errors.Is(err, refused) || resident.ID != "" || calls != 1 || budget.Snapshot().Allocations != 0 {
+		t.Fatalf("failed offer persisted a resident or kept quota: %+v %v calls=%d", resident, err, calls)
+	}
+	if rows, err := r.Snapshot(); err != nil || len(rows) != 0 {
+		t.Fatalf("failed offer put a resident in ownership readback: %+v %v", rows, err)
+	}
+
+	persist = true
+	resident, err := start()
+	if err != nil || resident.PID == 0 || calls != 2 {
+		t.Fatalf("quota recovery did not start once: %+v %v calls=%d", resident, err, calls)
+	}
+	if raw, err := os.ReadFile(offerPath); err != nil || string(raw) != "one-shot" {
+		t.Fatalf("original start offer is missing: %q %v", raw, err)
+	}
+	if _, err := start(); err == nil || calls != 2 {
+		t.Fatal("existing resident accepted a repeated start offer")
+	}
+	if _, err := r.Release(resident.ID, "a"); err != nil {
+		t.Fatal(err)
+	}
+	awaitResidentExit(t, r, resident.ID)
+}
+
 func TestResidentGuardLastLease(t *testing.T) {
 	r, b, spec := guardResidentFixture(t)
 	var busy atomic.Bool

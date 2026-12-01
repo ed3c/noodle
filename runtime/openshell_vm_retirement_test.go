@@ -104,7 +104,13 @@ func configureVMRetirementFixture(t *testing.T, root string, g *custodyGateway, 
 		}
 		delete(g.sandboxes, request.Name)
 		if config.Mode != "keep-disk" {
-			if err := os.Remove(filepath.Join(config.Storage.Root, "sandboxes", request.ExpectedSandboxId)); err != nil {
+			dir := filepath.Join(config.Storage.Root, "sandboxes", request.ExpectedSandboxId)
+			if config.Mode == "completed-archive" {
+				if err := os.Remove(filepath.Join(dir, "stopped")); err != nil {
+					return nil, err
+				}
+			}
+			if err := os.Remove(dir); err != nil {
 				return nil, err
 			}
 		}
