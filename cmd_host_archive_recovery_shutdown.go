@@ -14,7 +14,7 @@ type hostArchiveRecoveryShutdownHolder interface {
 
 func (h *noodleHost) holdShutdownArchive(ctx context.Context, c *hostContext, before time.Time) (hostRequest, bool) {
 	holder, ok := c.runtime.(hostArchiveRecoveryShutdownHolder)
-	if !ok || !c.openShell || !c.receipt.CleanupCompleted || c.done == nil || c.failed {
+	if before.IsZero() || !ok || !c.openShell || !c.receipt.CleanupCompleted || c.done == nil || c.failed {
 		return hostRequest{}, false
 	}
 	hold, err := archiveRecoveryPaused(filepath.Join(c.receipt.ProjectDir, ".noodle"))

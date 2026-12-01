@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"slices"
-	"time"
 
 	"github.com/poteto/noodle/internal/admission"
 )
@@ -40,7 +39,7 @@ func (h *noodleHost) beginShutdown(serviceCtx context.Context) {
 	if h.shutdown != nil {
 		return
 	}
-	before := time.Now()
+	before := archiveShutdownCutoff()
 	s := &hostShutdown{jobs: make(chan hostShutdownJob, len(h.contexts)+1), results: make(chan hostShutdownResult, len(h.contexts)+1),
 		archives: make(map[string]hostRequest)}
 	h.shutdown = s

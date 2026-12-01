@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/poteto/noodle/loop"
 	loopruntime "github.com/poteto/noodle/runtime"
 	"github.com/poteto/noodle/worktree/archive"
+	"golang.org/x/sys/unix"
 )
 
 type shutdownArchiveHolderFixture struct {
@@ -89,6 +91,7 @@ func TestHostShutdownKeepsOnlyPreapprovedOriginalArchive(t *testing.T) {
 			}
 			disposition := filepath.Join(session, archiveRecoveryCleanupDispositionFile)
 			chosen := write(disposition, d)
+			awaitArchiveApprovalBeforeShutdown(t, disposition, landing)
 			confirmed := false
 			owner.runtime = shutdownArchiveHolderFixture{runtime, func() loopruntime.SessionReadbackFileRef {
 				if variant == "late disposition" || variant == "late landing" {
@@ -142,5 +145,28 @@ func TestHostShutdownKeepsOnlyPreapprovedOriginalArchive(t *testing.T) {
 				t.Fatalf("replay did not preserve unknown readback: %+v", observed)
 			}
 		})
+	}
+}
+
+func awaitArchiveApprovalBeforeShutdown(t *testing.T, paths ...string) {
+	t.Helper()
+	var latest time.Time
+	for _, path := range paths {
+		var state unix.Stat_t
+		if err := unix.Lstat(path, &state); err != nil {
+			t.Fatal(err)
+		}
+		if changed := time.Unix(state.Ctim.Unix()); changed.After(latest) {
+			latest = changed
+		}
+	}
+	// Wait for the observed files to predate the cutoff. Linux can publish
+	// either approval in the same tick that would otherwise start shutdown.
+	expires := time.Now().Add(time.Second)
+	for !latest.Before(archiveShutdownCutoff()) {
+		if time.Now().After(expires) {
+			t.Fatal("archive approvals did not predate the shutdown cutoff")
+		}
+		runtime.Gosched()
 	}
 }
