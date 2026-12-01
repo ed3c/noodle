@@ -85,6 +85,7 @@ type hostRequest struct {
 	RequestFile                string                              `json:"-"`
 	HostDir                    string                              `json:"-"`
 	AdoptCurrentProfile        bool                                `json:"adopt_current_profile,omitempty"`
+	ArchivedCheckoutRetirement *archivedCheckoutRelease            `json:"archived_checkout_retirement,omitempty"`
 	RejectedReviewAdoption     *loopruntime.SessionReadbackFileRef `json:"rejected_review_adoption,omitempty"`
 	ControllerOnly             bool                                `json:"controller_only,omitempty"`
 	DispatchBlocked            string                              `json:"dispatch_blocked,omitempty"`

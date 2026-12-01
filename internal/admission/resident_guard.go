@@ -32,10 +32,17 @@ func guardedFingerprint(fingerprint, guardID string) string {
 }
 
 func (r *Residents) AcquireGuarded(spec ResidentSpec, contextID string, budget *Budget, guard *ResidentGuard) (Resident, error) {
+	return r.AcquireGuardedWithStartOffer(spec, contextID, budget, guard, nil)
+}
+
+// AcquireGuardedWithStartOffer records a one-shot offer only for a new
+// resident, after its quota is reserved and before the start intent. The offer
+// is a bounded durable write under the owner lock and must not reenter Residents.
+func (r *Residents) AcquireGuardedWithStartOffer(spec ResidentSpec, contextID string, budget *Budget, guard *ResidentGuard, beforeStart func() error) (Resident, error) {
 	if guard == nil || guard.check == nil || guard.id == "" || guard.timeout <= 0 || guard.timeout > 30*time.Second {
 		return Resident{}, errors.New("resident release guard missing")
 	}
-	return r.acquire(spec, contextID, contextID, budget, nil, "", guard)
+	return r.acquireWithStartOffer(spec, contextID, contextID, budget, nil, "", guard, beforeStart)
 }
 
 // Called with r.mu held and returns with it held. Never hold Residents.mu while

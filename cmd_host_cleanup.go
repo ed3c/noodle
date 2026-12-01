@@ -18,10 +18,13 @@ import (
 
 func newHostCleanupCmd(app *App) *cobra.Command {
 	var requestFile, instanceID string
-	var apply bool
+	var apply, settleArchived bool
 	cmd := &cobra.Command{Use: "cleanup", Short: "Inspect or release completed contexts through their original Host", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		if apply && instanceID == "" {
 			return errors.New("cleanup apply requires the instance-id from inspect")
+		}
+		if settleArchived {
+			return runArchivedCheckoutRetirement(cmd, app.projectDir, requestFile, instanceID, apply)
 		}
 		if requestFile != "" {
 			result := callHost(cmd.Context(), hostRequest{Operation: "cleanup", ProjectDir: app.projectDir, RequestFile: requestFile, Apply: apply, InstanceID: instanceID})
@@ -73,6 +76,7 @@ func newHostCleanupCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&instanceID, "instance-id", "", "Original Host instance from cleanup inspection")
 	cmd.Flags().StringVar(&requestFile, "request-file", "", "Limit cleanup to the original native request")
 	cmd.Flags().BoolVar(&apply, "apply", false, "Release eligible completed contexts after fresh native checks")
+	cmd.Flags().BoolVar(&settleArchived, "settle-legacy-completed", false, "Settle a verified archived OpenShell checkout through its original Host")
 	return cmd
 }
 
