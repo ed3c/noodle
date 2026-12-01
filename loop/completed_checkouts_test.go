@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/poteto/noodle/internal/admission"
 	"github.com/poteto/noodle/internal/state"
 	loopruntime "github.com/poteto/noodle/runtime"
 	"github.com/poteto/noodle/worktree"
@@ -155,10 +154,7 @@ func TestLegacyCompletedCheckoutRepairPreservesOriginalSignedOperation(t *testin
 	attempt := order.Stages[0].Attempts[0]
 	expected, candidate, err := l.completedCheckoutCandidate(order, order.Stages[0], attempt)
 	if err != nil || plan.Name != cook.worktreeName || plan.Expected != expected ||
-		plan.Operation != l.completedCheckoutOperation(cook.orderID, attempt.AttemptID, candidate) ||
-		plan.Session != (loopruntime.CompletedSessionBinding{OrderID: cook.orderID, SessionID: attempt.SessionID,
-			WorktreePath: worktree.WorktreePath(l.deps.Execution.Root(), cook.worktreeName), Provider: cook.stage.Provider, Model: cook.stage.Model}) ||
-		plan.ControlID != cmd.ID || plan.ControlAction != cmd.Action {
+		plan.Operation != l.completedCheckoutOperation(cook.orderID, attempt.AttemptID, candidate) {
 		t.Fatal("repair selected a different signed checkout operation", plan, err)
 	}
 	originalACK := recoveryRead(t, ack)
@@ -222,68 +218,5 @@ func TestLegacyCompletedCheckoutRepairPreservesOriginalSignedOperation(t *testin
 	head, err := recoveryGit(app.Root, "rev-parse", expected.Branch)
 	if err != nil || head != expected.Head {
 		t.Fatal("repair lost the original accepted branch", head, err)
-	}
-	verifyCompletedCheckoutRepairReclamation(t, plan, *l.deps.CheckoutArchivePolicy, rows[0],
-		admission.MachineSessionBinding{ContextID: l.deps.AdmissionContext, ProjectDir: app.Root,
-			OrderID: cook.orderID, AttemptID: attempt.AttemptID, SessionID: attempt.SessionID,
-			Runtime: "openshell", WorktreePath: physical})
-}
-
-func verifyCompletedCheckoutRepairReclamation(t *testing.T, plan CompletedCheckoutRepair, policy archive.FileRef, row completedCheckoutReclamation, lease admission.MachineSessionBinding) {
-	t.Helper()
-	retired := loopruntime.CleanupSessionRetirement{State: loopruntime.CleanupSessionRetired, OutcomeStatus: loopruntime.StatusCompleted,
-		SessionID: lease.SessionID, NativeAttemptID: "original-native-attempt", SandboxID: "original-sandbox",
-		NativeDeletionOutcome: "unknown"} // Fresh VM and disk absence may recover a lost native ACK.
-	path := filepath.Join(filepath.Dir(plan.Sources["checkpoint"].Path), "sessions", lease.SessionID, "openshell-dispatch.json")
-	dispatch := map[string]any{"ContextID": lease.ContextID, "OrderID": lease.OrderID, "SessionID": lease.SessionID,
-		"AttemptID": retired.NativeAttemptID, "Target": plan.Session.WorktreePath, "CandidateHead": plan.Expected.Head,
-		"Worker": loopruntime.OpenShellWorkerRecord{Identity: loopruntime.OpenShellIdentity{
-			Sandbox: loopruntime.OpenShellSandboxRef{SandboxID: retired.SandboxID}}}}
-	recoveryWriteJSON(t, path, dispatch)
-	dispatchRef, err := loopruntime.ReadSessionReadbackFile(path, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	custodyPath := filepath.Join(t.TempDir(), "owner.json")
-	recoveryWriteJSON(t, custodyPath, map[string]string{"fixture_retirement": retired.State})
-	custody, err := loopruntime.ReadSessionReadbackFile(custodyPath, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	observed := loopruntime.CleanupSessionReadback{OutcomeStatus: loopruntime.StatusCompleted, PublishedHead: plan.Expected.Head,
-		Execution: loopruntime.CompletedSessionReadback{NativePhase: "Retired", StopAcknowledged: true,
-			NativeAttemptID: retired.NativeAttemptID, CandidateHead: plan.Expected.Head, Retirement: &retired,
-			Sources: map[string]loopruntime.SessionReadbackFileRef{"openshell-dispatch.json": dispatchRef, "native_custody": custody}}}
-	proof, err := plan.MachineReclamation(policy, lease, observed)
-	if err != nil || proof.Binding != lease || proof.CheckoutOperation != row.Operation ||
-		proof.RuntimeState != retired.State || proof.NativeAttemptID != retired.NativeAttemptID ||
-		proof.SandboxID != retired.SandboxID || proof.NativeDeletionOutcome != "unknown" ||
-		len(proof.Sources) != 5 || proof.Sources["main_ack"] != (admission.MachineSettlementFile)(row.MainACK) ||
-		proof.Sources["checkout_packet"] != (admission.MachineSettlementFile)(row.Archive.Packet) ||
-		proof.Sources["checkout_removal"] != (admission.MachineSettlementFile)(row.Archive.Removal) ||
-		proof.Sources["checkout_verification_release"] != (admission.MachineSettlementFile)(row.Archive.VerificationRelease) ||
-		proof.Sources["native_custody"] != (admission.MachineSettlementFile)(custody) {
-		t.Fatal("retirement did not project the original ordinary closure", proof, err)
-	}
-	foreign := lease
-	foreign.AttemptID = "foreign-attempt"
-	if _, err = plan.MachineReclamation(policy, foreign, observed); err == nil {
-		t.Fatal("another canonical attempt was accepted")
-	}
-	pending := observed
-	pending.Execution.NativePhase, pending.Execution.Retirement = "Stopped", nil
-	if _, err = plan.MachineReclamation(policy, lease, pending); err == nil {
-		t.Fatal("stopped VM was mistaken for Retired")
-	}
-	retired.SandboxID = "foreign-sandbox"
-	if _, err = plan.MachineReclamation(policy, lease, observed); err == nil {
-		t.Fatal("another native VM was accepted")
-	}
-	retired.SandboxID = proof.SandboxID
-	if err = os.WriteFile(row.Archive.VerificationRelease.Path, []byte("{}"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = plan.MachineReclamation(policy, lease, observed); err == nil {
-		t.Fatal("changed signed checkout release was accepted")
 	}
 }

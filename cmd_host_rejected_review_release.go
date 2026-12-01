@@ -591,6 +591,18 @@ func readRejectedReviewRoundRelease(ctx context.Context, p rejectedReviewRelease
 }
 
 func readRejectedReviewGatewayExit(ctx context.Context, p rejectedReviewReleasePlan) (loopruntime.SessionReadbackFileRef, error) {
+	ref, err := readOriginalGatewayNormalExit(p)
+	if err != nil {
+		return ref, err
+	}
+	_, identity, err := residentRetirementResources(ctx, p.OwnerBefore.Current.HostDir, p.Generation, nativeEmptyHostRetirement(), true)
+	if err != nil || !p.Host.Process.SameGeneration(identity) {
+		return ref, fmt.Errorf("original source Host zero-context and shared-quota readback unavailable: %v", err)
+	}
+	return ref, nil
+}
+
+func readOriginalGatewayNormalExit(p rejectedReviewReleasePlan) (loopruntime.SessionReadbackFileRef, error) {
 	var rows map[string]admission.Resident
 	ref, err := loopruntime.ReadSessionReadbackFile(filepath.Join(p.Generation.Directory, "residents.json"), &rows)
 	if err != nil {
@@ -612,10 +624,6 @@ func readRejectedReviewGatewayExit(ctx context.Context, p rejectedReviewReleaseP
 	}
 	if absent, err := procx.ProcessGroupAbsent(p.Gateway.Process.Group); err != nil || !absent {
 		return ref, errors.New("original gateway process group remains occupied or unknown")
-	}
-	_, identity, err := residentRetirementResources(ctx, p.OwnerBefore.Current.HostDir, p.Generation, nativeEmptyHostRetirement(), true)
-	if err != nil || !p.Host.Process.SameGeneration(identity) {
-		return ref, fmt.Errorf("original source Host zero-context and shared-quota readback unavailable: %v", err)
 	}
 	return ref, loopruntime.VerifySessionReadbackFiles(map[string]loopruntime.SessionReadbackFileRef{"original_gateway_normal_wait": ref})
 }

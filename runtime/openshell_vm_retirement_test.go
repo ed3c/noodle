@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	pb "github.com/NVIDIA/OpenShell/sdk/go/proto/openshellv1"
-	"github.com/poteto/noodle/internal/admission"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -72,30 +70,6 @@ func configureVMRetirementFixture(t *testing.T, root string, g *custodyGateway, 
 		}
 		return &pb.DeleteSandboxResponse{SandboxId: id, Outcome: pb.DeletionOutcome_DELETION_OUTCOME_COMPLETED}, nil
 	}
-	if config.Mode == "cold-reopen" {
-		saved := filepath.Join(root, "cold-fixture-vm.json")
-		if original, err := os.ReadFile(saved); err == nil {
-			var sandbox pb.Sandbox
-			if err = json.Unmarshal(original, &sandbox); err != nil {
-				t.Fatal(err)
-			}
-			g.sandboxes[sandbox.GetMetadata().GetName()] = &sandbox
-		} else if !os.IsNotExist(err) {
-			t.Fatal(err)
-		}
-		stop := native.stop
-		native.stop = func(ctx context.Context, request *pb.StopSandboxRequest) (*pb.SandboxResponse, error) {
-			response, err := stop(ctx, request)
-			if err != nil {
-				return response, err
-			}
-			raw, err := json.Marshal(response.GetSandbox())
-			if err != nil {
-				return response, err
-			}
-			return response, os.WriteFile(saved, raw, 0600)
-		}
-	}
 	if config.Mode == "old" {
 		return
 	}
@@ -130,15 +104,13 @@ func configureVMRetirementFixture(t *testing.T, root string, g *custodyGateway, 
 		}
 		delete(g.sandboxes, request.Name)
 		if config.Mode != "keep-disk" {
-			if config.Mode == "cold-reopen" {
-				if err := os.Remove(filepath.Join(config.Storage.Root, "sandboxes", request.ExpectedSandboxId, "stopped")); err != nil {
-					return nil, err
-				}
-				if err := os.Remove(filepath.Join(root, "cold-fixture-vm.json")); err != nil {
+			dir := filepath.Join(config.Storage.Root, "sandboxes", request.ExpectedSandboxId)
+			if config.Mode == "completed-archive" {
+				if err := os.Remove(filepath.Join(dir, "stopped")); err != nil {
 					return nil, err
 				}
 			}
-			if err := os.Remove(filepath.Join(config.Storage.Root, "sandboxes", request.ExpectedSandboxId)); err != nil {
+			if err := os.Remove(dir); err != nil {
 				return nil, err
 			}
 		}
@@ -380,150 +352,5 @@ func TestCleanupVMRetirementRetainsArchivesAfterCheckoutRemoval(t *testing.T) {
 			t.Fatal("retired VM hid corrupted original evidence")
 		}
 		break
-	}
-}
-
-func TestCompletedVMColdReopenUsesOriginalPublicationAndRetiresWithoutReplay(t *testing.T) {
-	r, binding, fixture, storage := retirementRuntimeFixture(t, "cold-reopen")
-	custody := fixture.owner.custody.Snapshot()
-	original := custody.Records[0]
-	id := original.Worker.Identity.Sandbox.SandboxID
-	sandboxes := filepath.Join(storage.Root, "sandboxes")
-	stoppedPath := filepath.Join(sandboxes, id, "stopped")
-	if err := os.WriteFile(stoppedPath, []byte("stopped\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	control := filepath.Join(t.TempDir(), "control")
-	command := exec.Command("git", "clone", "--quiet", "--no-hardlinks", binding.WorktreePath, control)
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("clone original retained publication: %v %s", err, output)
-	}
-	if err := os.RemoveAll(binding.WorktreePath); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.owner.Release(r.config.ContextID); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
-	defer cancel()
-	if err := fixture.residents.WaitClosed(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := fixture.owner.Close(); err != nil {
-		t.Fatal(err)
-	}
-	managedMarker(t, fixture.root, "fixture-retirement-hold")
-	openFresh := func(generation int) *OpenShellGateway {
-		t.Helper()
-		var child managedChildConfig
-		configuration := filepath.Join(fixture.root, "child.json")
-		raw, err := os.ReadFile(configuration)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = json.Unmarshal(raw, &child); err != nil {
-			t.Fatal(err)
-		}
-		child.ResidentDirectory = filepath.Join(fixture.root, fmt.Sprintf("generation-%d", generation))
-		if err = os.Mkdir(child.ResidentDirectory, 0700); err != nil {
-			t.Fatal(err)
-		}
-		fresh, err := admission.OpenResidents(child.ResidentDirectory)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fixture.residents = fresh
-		writeReadbackJSON(t, configuration, child)
-		t.Cleanup(func() {
-			managedMarker(t, fixture.root, "exit")
-			wait, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := fresh.WaitClosed(wait); err != nil {
-				t.Error(err)
-			}
-		})
-		return fixture.open(t)
-	}
-	r.config.Gateway = openFresh(2)
-	foreign := filepath.Join(sandboxes, "foreign")
-	if err := os.Mkdir(foreign, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.RecoverCompletedSessionAfterDetach(ctx, binding, control, id); err == nil {
-		t.Fatal("VM that could resurrect on startup did not prevent cold reopen")
-	}
-	fixture.spawns(t, 1)
-	if err := os.Remove(foreign); err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.Listen("tcp", strings.TrimPrefix(fixture.spec.Binding.Gateway, "https://"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, acquireErr := r.RecoverCompletedSessionAfterDetach(ctx, binding, control, id)
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if acquireErr == nil || !strings.Contains(acquireErr.Error(), "listener already present") || !r.config.Gateway.closed {
-		t.Fatal("unstarted cold Gateway reserved custody after a foreign listener", acquireErr)
-	}
-	fixture.spawns(t, 1)
-	if rows, err := fixture.residents.Snapshot(); err != nil || len(rows) != 0 {
-		t.Fatal("pre-start refusal created a resident", rows, err)
-	}
-
-	r.config.Gateway = openFresh(3)
-	managedMarker(t, fixture.root, "inventory-unavailable")
-	if _, err := r.RecoverCompletedSessionAfterDetach(ctx, binding, control, id); err == nil ||
-		!strings.Contains(err.Error(), "temporary inventory outage") {
-		t.Fatal("cold Gateway readiness failure was lost", err)
-	}
-	rows, err := fixture.residents.Snapshot()
-	if err != nil || len(rows) != 1 || rows[0].PID != r.config.Gateway.resident.PID || rows[0].PID <= 1 ||
-		rows[0].State != "running" || !strings.Contains(rows[0].Error, "resident release guard refused") ||
-		r.config.Gateway.closed {
-		t.Fatal("readiness failure did not retain its guarded original resident", rows, err)
-	}
-	fixture.spawns(t, 2)
-	if _, err := os.Stat(filepath.Join(fixture.root, "vm-deletions")); !os.IsNotExist(err) {
-		t.Fatal("readiness failure permitted a VM deletion", err)
-	}
-	if err := os.Remove(filepath.Join(fixture.root, "inventory-unavailable")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.config.Gateway.Readback(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := r.config.Gateway.Release(r.config.ContextID); err != nil {
-		t.Fatal(err)
-	}
-	if err := fixture.residents.WaitClosed(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.config.Gateway.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	for expectedSpawns := 3; expectedSpawns <= 4; expectedSpawns++ {
-		r.config.Gateway = openFresh(expectedSpawns + 1)
-		readback, err := r.RecoverCompletedSessionAfterDetach(ctx, binding, control, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		retired := readback.Execution.Retirement
-		if retired == nil || retired.SandboxID != id || retired.NativeAttemptID != original.Task.AttemptID ||
-			readback.Execution.MainProcessInstanceID != original.MainProcessInstanceID ||
-			retired.State != CleanupSessionRetired || readback.OutcomeStatus != StatusCompleted {
-			t.Fatalf("cold reopen changed the original completed session: %+v", readback)
-		}
-		assertOriginalReadbackArchives(t, readback.Execution.Sources)
-		fixture.spawns(t, expectedSpawns)
-		if _, err := os.Lstat(filepath.Join(sandboxes, id)); !os.IsNotExist(err) {
-			t.Fatal("original retired sandbox files remain", err)
-		}
-		raw, err := os.ReadFile(filepath.Join(fixture.root, "vm-deletions"))
-		if err != nil || strings.TrimSpace(string(raw)) != id {
-			t.Fatalf("original native retirement was not performed exactly once: %q %v", raw, err)
-		}
 	}
 }

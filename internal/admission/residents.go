@@ -256,6 +256,9 @@ func (r *Residents) Acquire(spec ResidentSpec, contextID string, budget *Budget)
 	return r.acquire(spec, contextID, contextID, budget, nil, "", nil)
 }
 func (r *Residents) acquire(spec ResidentSpec, contextID, permitContext string, budget *Budget, consumer *ResidentConsumer, group string, guard *ResidentGuard) (Resident, error) {
+	return r.acquireWithStartOffer(spec, contextID, permitContext, budget, consumer, group, guard, nil)
+}
+func (r *Residents) acquireWithStartOffer(spec ResidentSpec, contextID, permitContext string, budget *Budget, consumer *ResidentConsumer, group string, guard *ResidentGuard, beforeStart func() error) (Resident, error) {
 	// These exact helper entry points implement the test-only stateless contract.
 	// Other residents require an explicit opt-in and may not borrow this policy.
 	if fixtureHelper(spec.Argv) {
@@ -288,6 +291,9 @@ func (r *Residents) acquire(spec ResidentSpec, contextID, permitContext string, 
 			return Resident{}, errors.New("guarded resident force_after_grace unsupported")
 		}
 		fingerprint = guardedFingerprint(fingerprint, guardID)
+	}
+	if beforeStart != nil && r.records[key] != nil {
+		return Resident{}, errors.New("resident start offer requires a fresh owner record")
 	}
 	for _, old := range r.records {
 		if old.Name == spec.Name && old.Sharing != spec.Sharing && (old.GuardID != "" || guardID != "") {
@@ -334,6 +340,12 @@ func (r *Residents) acquire(spec ResidentSpec, contextID, permitContext string, 
 	permit, err := budget.tryAcquire(permitContext, true, key, "")
 	if err != nil {
 		return Resident{}, err
+	}
+	if beforeStart != nil {
+		if err := beforeStart(); err != nil {
+			permit.Release()
+			return Resident{}, err
+		}
 	}
 	v := &Resident{ID: key, Name: spec.Name, Fingerprint: fingerprint, Sharing: spec.Sharing, State: "starting", Contexts: []string{contextID}, ForceAfterGrace: spec.ForceAfterGrace, TestFixture: spec.TestFixture, GuardID: guardID}
 	if consumer != nil {

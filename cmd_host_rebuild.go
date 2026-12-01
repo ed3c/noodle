@@ -209,6 +209,9 @@ func newHostRebuildCmd() *cobra.Command {
 		if !ok || owner.Original.BinarySHA256 != binding.BinarySHA256 || owner.EnvironmentSHA != binding.EnvironmentSHA256 || !hostReceiptMatches(req, owner.Original) {
 			return errors.New("original task request binding changed")
 		}
+		if strings.HasPrefix(owner.MaintenanceHold, archivedCheckoutRetirementHold) {
+			return errors.New("original archived checkout is held for retirement")
+		}
 		req.AdoptCurrentProfile = adoptProfile
 		target, ok := p.Generations[p.Active]
 		if !ok || target.State != "active" {
@@ -272,6 +275,11 @@ func (h *noodleHost) prepareRollingRebuild(ctx context.Context, req hostRequest)
 	owner, ok := p.Owners[req.RequestID]
 	if !ok || (p.Active == h.instanceID && !(req.AdoptCurrentProfile && owner.ControllerOnly)) || owner.Current.HostInstanceID != h.instanceID || !hostReceiptMatches(req, owner.Original) || req.AdmissionSHA != owner.Original.BinarySHA256 {
 		return hostError("refused", errors.New("original round or selected successor differs"))
+	}
+	if strings.HasPrefix(owner.MaintenanceHold, archivedCheckoutRetirementHold) || req.ArchivedCheckoutRetirement != nil {
+		if err := verifyArchivedCheckoutReleaseOffer(p, owner, req); err != nil {
+			return hostError("refused", err)
+		}
 	}
 	if owner.State == "ready" {
 		return hostResponse{owner.Current, "ok", ""}

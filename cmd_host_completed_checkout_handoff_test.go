@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -20,27 +18,5 @@ func TestLegacyCompletedSettlementRequiresOriginalRequestAndInstance(t *testing.
 		if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "original request and Host instance") {
 			t.Fatalf("unbound settlement was not rejected: %v", err)
 		}
-	}
-}
-
-func TestLegacyCompletedSettlementDriverReadbackRejectsAlternatePath(t *testing.T) {
-	directory, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	driver := filepath.Join(directory, "openshell-driver-vm")
-	if err = os.WriteFile(driver, []byte("qualified fixture"), 0500); err != nil {
-		t.Fatal(err)
-	}
-	ref, err := legacyColdDriverRef(driver)
-	if err != nil || ref.Path != driver || ref.SHA256 != hostDigest([]byte("qualified fixture")) {
-		t.Fatalf("original driver did not bind its exact bytes: %v", err)
-	}
-	alternative := filepath.Join(directory, "alternate")
-	if err = os.Symlink(driver, alternative); err != nil {
-		t.Skipf("symlink unavailable: %v", err)
-	}
-	if _, err = legacyColdDriverRef(alternative); err == nil {
-		t.Fatal("alternate driver path was accepted")
 	}
 }

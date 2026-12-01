@@ -19,20 +19,13 @@ import (
 
 func newHostCleanupCmd(app *App) *cobra.Command {
 	var requestFile, instanceID, tool, digest string
-	var apply, repairCheckout, handoff bool
+	var apply, repairCheckout, settleArchived bool
 	cmd := &cobra.Command{Use: "cleanup", Short: "Inspect or release completed contexts through their original Host", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		if handoff {
+		if settleArchived {
 			if repairCheckout || requestFile == "" || instanceID == "" || tool != "" || digest != "" {
-				return errors.New("legacy completed handoff requires only the original request and Host instance")
+				return errors.New("archived checkout settlement requires only the original request and Host instance")
 			}
-			output, err := settleLegacyCompletedHost(cmd.Context(), app.projectDir, requestFile, instanceID, apply)
-			if err != nil {
-				output["error"] = err.Error()
-			}
-			if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(output); encodeErr != nil {
-				return encodeErr
-			}
-			return err
+			return runArchivedCheckoutRetirement(cmd, app.projectDir, requestFile, instanceID, apply)
 		}
 		if repairCheckout {
 			if requestFile == "" || instanceID == "" || !filepath.IsAbs(tool) || len(digest) != 64 {
@@ -105,7 +98,7 @@ func newHostCleanupCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&requestFile, "request-file", "", "Limit cleanup to the original native request")
 	cmd.Flags().BoolVar(&apply, "apply", false, "Release eligible completed contexts after fresh native checks")
 	cmd.Flags().BoolVar(&repairCheckout, "repair-completed-checkout", false, "Reclaim one original completed checkout under its paused legacy owner")
-	cmd.Flags().BoolVar(&handoff, "settle-legacy-completed", false, "Continue one archived completed task whose original Host cannot read the machine ledger")
+	cmd.Flags().BoolVar(&settleArchived, "settle-legacy-completed", false, "Settle a verified archived OpenShell checkout through its original Host")
 	cmd.Flags().StringVar(&tool, "worktrunk", "", "Exact Worktrunk executable for a legacy completed checkout")
 	cmd.Flags().StringVar(&digest, "worktrunk-sha256", "", "Expected digest of the legacy checkout removal executable")
 	return cmd

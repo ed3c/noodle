@@ -736,6 +736,14 @@ func (h *noodleHost) reconcileRollingRound(req hostRequest) hostResponse {
 	if !allowed {
 		return hostError("refused", errors.New("round belongs to another generation"))
 	}
+	if strings.HasPrefix(owner.MaintenanceHold, archivedCheckoutRetirementHold) {
+		// This round's owner has already been selected for terminal retirement.
+		// A readback must preserve its native ACK and held state.
+		if owner.Current.HostInstanceID != h.instanceID || h.blocked || owner.Current.ContextState == "failed" {
+			return hostError("unknown_effect", errors.New("original archived round readback unavailable"))
+		}
+		return hostReceiptResult(owner.Current)
+	}
 	for i := len(h.receipts) - 1; i >= 0; i-- {
 		r := h.receipts[i]
 		if hostReceiptMatches(req, r) && r.BinarySHA256 == h.binarySHA {

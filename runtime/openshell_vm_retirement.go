@@ -48,6 +48,13 @@ func validateVMRetirement(record OpenShellCustodyRecord) error {
 			retirement.Sources["checkout_verification_release"].Path == "" {
 			return fmt.Errorf("original archive recovery VM retirement evidence is incomplete")
 		}
+	} else if retirement.Sources["original_gateway_normal_wait"].Path != "" {
+		if err := validateCompletedRecord(record, record.Worker.Identity); err != nil {
+			return err
+		}
+		if err := validateArchivedCheckoutRetirementSources(retirement.Sources); err != nil {
+			return err
+		}
 	} else if retirement.Sources["rejected_review_release"].Path != "" {
 		if err := validateCompletedRecord(record, record.Worker.Identity); err != nil {
 			return err
@@ -149,7 +156,10 @@ func (c *OpenShellCustody) retireCleanupSession(ctx context.Context, task OpenSh
 	if record.Retirement != nil {
 		originalReview := record.Retirement.Sources["rejected_review_release"].Path != ""
 		requestedReview := sources["rejected_review_release"].Path != ""
-		if (recovery != nil || originalReview || requestedReview) && !maps.Equal(record.Retirement.Sources, sources) {
+		originalArchive := record.Retirement.Sources["original_gateway_normal_wait"].Path != ""
+		requestedArchive := sources["original_gateway_normal_wait"].Path != ""
+		if (recovery != nil || originalReview || requestedReview || originalArchive || requestedArchive) &&
+			!maps.Equal(record.Retirement.Sources, sources) {
 			return CleanupSessionRetirement{}, fmt.Errorf("original VM retirement disposition changed")
 		}
 	}

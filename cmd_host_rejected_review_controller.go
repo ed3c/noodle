@@ -17,18 +17,27 @@ import (
 // machine-wide resource producer after the original disk and lease readback.
 func retireRejectedReviewController(ctx context.Context, p rejectedReviewReleasePlan, intent loopruntime.SessionReadbackFileRef,
 	result rejectedReviewRoundRelease) (rejectedReviewRoundRelease, error) {
-	root := p.OwnerBefore.Current.HostDir
+	scope := func(pool hostPool) (hostGeneration, error) {
+		return rejectedReviewControllerScope(pool, p, intent.SHA256)
+	}
+	return retireOriginalController(ctx, p.OwnerBefore.Current.HostDir, p.Host, p.Gateway, scope, intent,
+		p.next("reconcile", intent.SHA256), p.next("finish", intent.SHA256), result)
+}
+
+func retireOriginalController(ctx context.Context, root string, host, gateway hostOperatorActor, scope func(hostPool) (hostGeneration, error),
+	intent loopruntime.SessionReadbackFileRef, reconcile, finish *rejectedReviewReleaseNext,
+	result rejectedReviewRoundRelease) (rejectedReviewRoundRelease, error) {
 	pool, err := readHostPool(root)
 	if err != nil {
 		return result, err
 	}
-	g, err := rejectedReviewControllerScope(pool, p, intent.SHA256)
+	g, err := scope(pool)
 	if err != nil {
 		return result, err
 	}
 	if pool.Active == g.ID {
 		_, identity, err := residentRetirementResources(ctx, root, g, nativeEmptyHostRetirement(), true)
-		if err != nil || !p.Host.Process.SameGeneration(identity) {
+		if err != nil || !host.Process.SameGeneration(identity) {
 			return result, errors.New("original controller zero-context residency cannot be verified")
 		}
 		directory, err := admission.DefaultMachineCapacityDirectory()
@@ -43,7 +52,7 @@ func retireRejectedReviewController(ctx context.Context, p rejectedReviewRelease
 			return result, err
 		}
 		if err := updateHostPool(root, func(pool *hostPool) error {
-			current, err := rejectedReviewControllerScope(*pool, p, intent.SHA256)
+			current, err := scope(*pool)
 			if err != nil {
 				return err
 			}
@@ -62,7 +71,7 @@ func retireRejectedReviewController(ctx context.Context, p rejectedReviewRelease
 	wait, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	for {
-		result, err = readRejectedReviewController(p, intent, result)
+		result, err = readRetiringController(root, host, gateway, scope, reconcile, finish, result)
 		if err != nil || result.Status == "source_host_retired" {
 			return result, err
 		}
@@ -71,7 +80,7 @@ func retireRejectedReviewController(ctx context.Context, p rejectedReviewRelease
 			if err != nil {
 				return result, err
 			}
-			g, err = rejectedReviewControllerScope(pool, p, intent.SHA256)
+			g, err = scope(pool)
 			if err != nil {
 				return result, err
 			}
@@ -79,7 +88,7 @@ func retireRejectedReviewController(ctx context.Context, p rejectedReviewRelease
 				return result, err
 			}
 			if err := updateHostPool(root, func(pool *hostPool) error {
-				current, err := rejectedReviewControllerScope(*pool, p, intent.SHA256)
+				current, err := scope(*pool)
 				if err != nil || pool.Active != "" || current.ResidentExit == nil || *current.ResidentExit != *result.SourceExit {
 					return errors.New("original controller exiting witness changed")
 				}
@@ -90,7 +99,7 @@ func retireRejectedReviewController(ctx context.Context, p rejectedReviewRelease
 				return result, err
 			}
 			result.Effects = append(result.Effects, "original_controller_resident_reservation_returned")
-			return readRejectedReviewController(p, intent, result)
+			return readRetiringController(root, host, gateway, scope, reconcile, finish, result)
 		}
 		select {
 		case <-wait.Done():
@@ -134,22 +143,30 @@ func rejectedReviewControllerScope(pool hostPool, p rejectedReviewReleasePlan, d
 
 func readRejectedReviewController(p rejectedReviewReleasePlan, intent loopruntime.SessionReadbackFileRef,
 	result rejectedReviewRoundRelease) (rejectedReviewRoundRelease, error) {
-	root := p.OwnerBefore.Current.HostDir
+	scope := func(pool hostPool) (hostGeneration, error) {
+		return rejectedReviewControllerScope(pool, p, intent.SHA256)
+	}
+	return readRetiringController(p.OwnerBefore.Current.HostDir, p.Host, p.Gateway, scope,
+		p.next("reconcile", intent.SHA256), p.next("finish", intent.SHA256), result)
+}
+
+func readRetiringController(root string, host, gateway hostOperatorActor, scope func(hostPool) (hostGeneration, error),
+	reconcile, finish *rejectedReviewReleaseNext, result rejectedReviewRoundRelease) (rejectedReviewRoundRelease, error) {
 	pool, err := readHostPool(root)
 	if err != nil {
 		return result, err
 	}
-	old, err := rejectedReviewControllerScope(pool, p, intent.SHA256)
+	old, err := scope(pool)
 	if err != nil {
 		return result, err
 	}
-	result.Status, result.Next = "source_controller_pending", p.next("reconcile", intent.SHA256)
+	result.Status, result.Next = "source_controller_pending", reconcile
 	result.SourceExit = nil
 	if pool.Active == old.ID {
-		result.Next = p.next("finish", intent.SHA256)
+		result.Next = finish
 		return result, nil
 	}
-	for _, actor := range []hostOperatorActor{p.Host, p.Gateway} {
+	for _, actor := range []hostOperatorActor{host, gateway} {
 		gone, err := procx.ObserveNativeExit(actor.Process)
 		if err != nil {
 			return result, err
@@ -169,8 +186,7 @@ func readRejectedReviewController(p rejectedReviewReleasePlan, intent loopruntim
 	if err != nil {
 		return result, err
 	}
-	result.SourceExit = &exit
-	result.Next = p.next("finish", intent.SHA256)
+	result.SourceExit, result.Next = &exit, finish
 	if old.State != "exited" {
 		return result, nil
 	}

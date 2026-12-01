@@ -41,16 +41,15 @@ type emptyHostRetirementJournal struct {
 }
 
 type emptyHostRetirementNative struct {
-	pinnedCLI         bool
-	settled           bool
-	legacyRoutingExit bool
-	expectedInstance  string
-	rpc               func(context.Context, string, hostRequest) (json.RawMessage, error)
-	observe           func(int) (procx.NativeIdentity, error)
-	budget            func(string) (*admission.Budget, error)
-	controlBudget     func(string) (*admission.Budget, error)
-	absent            func(procx.ProcessRecord) (bool, error)
-	verify            func(map[string]loopruntime.SessionReadbackFileRef) error
+	pinnedCLI        bool
+	settled          bool
+	expectedInstance string
+	rpc              func(context.Context, string, hostRequest) (json.RawMessage, error)
+	observe          func(int) (procx.NativeIdentity, error)
+	budget           func(string) (*admission.Budget, error)
+	controlBudget    func(string) (*admission.Budget, error)
+	absent           func(procx.ProcessRecord) (bool, error)
+	verify           func(map[string]loopruntime.SessionReadbackFileRef) error
 }
 
 func nativeEmptyHostRetirement() emptyHostRetirementNative {
@@ -283,8 +282,7 @@ func residentRetirementResources(ctx context.Context, root string, generation ho
 	if err = json.Unmarshal(raw, &observed); err != nil {
 		return raw, procx.NativeIdentity{}, err
 	}
-	routingErrorAllowed := observed.RollingError == "" || native.legacyRoutingExit && observed.RollingError == legacyCompletedRoutingExitError
-	if observed.Protocol != hostProtocol || observed.Root != root || observed.Dir != generation.Directory || observed.PID != generation.Process.PID || observed.Instance != generation.ID || observed.Binary != generation.Binary || observed.SHA != generation.SHA || observed.Contexts == nil || *observed.Contexts != 0 || observed.Rolling != 1 || !routingErrorAllowed || len(observed.Source) != 0 || observed.Shutdown == nil || observed.Shutdown.Requested == nil || *observed.Shutdown.Requested || observed.Residents == nil || observed.Residents.Error != nil || observed.Residents.Records == nil || !completed && len(observed.Residents.Records) != 0 || observed.Resources == nil {
+	if observed.Protocol != hostProtocol || observed.Root != root || observed.Dir != generation.Directory || observed.PID != generation.Process.PID || observed.Instance != generation.ID || observed.Binary != generation.Binary || observed.SHA != generation.SHA || observed.Contexts == nil || *observed.Contexts != 0 || observed.Rolling != 1 || observed.RollingError != "" || len(observed.Source) != 0 || observed.Shutdown == nil || observed.Shutdown.Requested == nil || *observed.Shutdown.Requested || observed.Residents == nil || observed.Residents.Error != nil || observed.Residents.Records == nil || !completed && len(observed.Residents.Records) != 0 || observed.Resources == nil {
 		return raw, procx.NativeIdentity{}, errors.New("original empty Host resources are foreign, busy or unknown")
 	}
 	for _, resident := range observed.Residents.Records {

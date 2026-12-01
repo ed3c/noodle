@@ -173,24 +173,7 @@ func retireCompletedGoalHost(ctx context.Context, root, goalFile, expected, exec
 	if phase == "prepared" || phase == "fenced" {
 		result["status"] = "unknown"
 		result["next"] = map[string]any{"owner": "noodle.swap-manager", "operation": "completed_host_retirement_readback", "argv": next}
-		commits, err := resumeLegacyCompletedExit(ctx, root, hostRoot, goal, instance, native, apply)
-		if err != nil {
-			return fail(err)
-		}
-		if len(commits) == 0 {
-			return result, nil
-		}
-		if !apply {
-			result["status"], result["commits"] = "eligible", commits
-			result["next"] = map[string]any{"owner": "noodle.swap-manager", "operation": "completed_host_retirement", "argv": append(slices.Clone(next), "--apply")}
-			return result, nil
-		}
-		actor, err = retireEmptyGoalHost(ctx, root, goal.Path, true, native)
-		result["native_retirement"] = actor
-		if err != nil || actor["status"] != "retired" {
-			return fail(errors.Join(errors.New("original Host retirement has an unresolved effect"), err))
-		}
-		phase = actor["status"]
+		return result, nil
 	}
 	if phase == "empty_actor_observed" {
 		if !apply {

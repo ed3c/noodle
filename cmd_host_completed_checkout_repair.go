@@ -32,15 +32,9 @@ type legacyCompletedCheckout struct {
 	policy     archive.FileRef
 	checkout   loop.CompletedCheckoutRepair
 	sources    map[string]loopruntime.SessionReadbackFileRef
-	task       admission.PreparationObservation
-	planned    []string
 }
 
 func readLegacyCompletedCheckout(ctx context.Context, project, requestFile, instance string) (legacyCompletedCheckout, error) {
-	return readLegacyCompletedCheckoutSource(ctx, project, requestFile, instance, false)
-}
-
-func readLegacyCompletedCheckoutSource(ctx context.Context, project, requestFile, instance string, handoff bool) (legacyCompletedCheckout, error) {
 	var result legacyCompletedCheckout
 	if !validPoolID(instance) {
 		return result, errors.New("original cleanup instance must be explicit")
@@ -51,9 +45,8 @@ func readLegacyCompletedCheckoutSource(ctx context.Context, project, requestFile
 	}
 	var binding hostRequestBinding
 	request, err := loopruntime.ReadSessionReadbackFile(requestFile, &binding)
-	detached := handoff && owner.Current.ContextState == "detached" && owner.Current.TerminalCause == loop.TerminalMigrationDetach
 	if err != nil || request != owner.Request || binding.Status != "accepted" || binding.RequiredHostInstanceID != instance ||
-		owner.Original.ProjectDir != project || owner.Current.ContextState != "active" && !detached ||
+		owner.Original.ProjectDir != project || owner.Current.ContextState != "active" ||
 		owner.Original.HostInstanceID != instance || owner.Current.HostInstanceID != instance ||
 		owner.Current.ContextID != owner.Original.ContextID || !owner.Current.CleanupCompleted {
 		return result, errors.Join(errors.New("original active completed-cleanup request differs"), err)
@@ -64,13 +57,9 @@ func readLegacyCompletedCheckoutSource(ctx context.Context, project, requestFile
 	}
 	entry := pool.Owners[binding.RequestID]
 	g := pool.Generations[instance]
-	state := "owned"
-	if detached {
-		state = "terminal"
-	}
 	if pool.Active != instance || g.State != "active" || len(pool.Queue) != 0 || g.Process.PID != owner.Current.HostPID ||
 		g.Process.SessionID != instance || g.Process.StartedAt.IsZero() || g.SourceService != nil ||
-		entry.State != state || entry.MaintenanceHold != "" || len(pool.Owners) != 1 || entry.ContextInputs == nil {
+		entry.State != "owned" || entry.MaintenanceHold != "" || len(pool.Owners) != 1 || entry.ContextInputs == nil {
 		return result, errors.New("original dedicated Host owner is not available for completed checkout repair")
 	}
 	kernel, err := readCompletedCheckoutKernel(ctx, g)
@@ -136,7 +125,7 @@ func readLegacyCompletedCheckoutSource(ctx context.Context, project, requestFile
 		return result, err
 	}
 	arch, err := archive.LoadConfig(policy.Path)
-	if err != nil || !handoff && arch.Worktrunk != nil {
+	if err != nil || arch.Worktrunk != nil {
 		return result, errors.Join(errors.New("repair requires an original policy without a Worktrunk pin"), err)
 	}
 	e, err := execution.New(project, completedRepairEnvironment(entry.ContextInputs.Home))
@@ -162,7 +151,7 @@ func readLegacyCompletedCheckoutSource(ctx context.Context, project, requestFile
 	for role, ref := range checkout.Sources {
 		sources[role] = ref
 	}
-	return legacyCompletedCheckout{owner, g, kernel, runtime, app, policy, checkout, sources, task, roots}, loopruntime.VerifySessionReadbackFiles(sources)
+	return legacyCompletedCheckout{owner, g, kernel, runtime, app, policy, checkout, sources}, loopruntime.VerifySessionReadbackFiles(sources)
 }
 
 func completedRepairEnvironment(home string) []string {
