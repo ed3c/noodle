@@ -39,7 +39,7 @@ func ReadReturnedUncreatedWorker(dir, owner, contextID, project string) (codeOnl
 	lease := audit.Lease
 	if audit.Schema != 1 || audit.ID != contextID || lease.Owner != owner || lease.ContextID != contextID ||
 		lease.Binding == nil || lease.Binding.ContextID != contextID || lease.Binding.ProjectDir != project ||
-		!lease.PreparationPromoted || lease.Settlement != nil || !lease.EffectsPossible {
+		lease.Preparation == nil || !lease.PreparationPromoted || lease.Settlement != nil || !lease.EffectsPossible {
 		return audit, errors.New("original code-only allocation audit differs")
 	}
 	if err := errors.Join(validateMachinePreparation(lease), validateMachineLeaseSettlement(lease),
@@ -58,6 +58,15 @@ func ReadReturnedUncreatedWorker(dir, owner, contextID, project string) (codeOnl
 
 func (a codeOnlyWorkerAudit) Binding() MachineSessionBinding {
 	return *a.Lease.Binding
+}
+
+func (a codeOnlyWorkerAudit) Preparation() PreparationObservation {
+	return PreparationObservation{
+		Reference: PreparationRef{ID: a.ID, SHA256: a.Lease.Preparation.SHA256},
+		Source:    a.Lease.Preparation.Source, Owner: a.Lease.Owner,
+		ContextID: a.Lease.ContextID, OrderID: a.Lease.OrderID, Runtime: a.Lease.Runtime,
+		Closed: true, Promoted: true, SessionBound: true,
+	}
 }
 
 // ReturnUncreatedWorker keeps a durable copy of the exact abandoned allocation

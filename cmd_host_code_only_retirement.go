@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/poteto/noodle/internal/admission"
@@ -133,6 +134,7 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 	result["host_root"], result["host_instance_id"], result["process_group_absent"] = host, instance, true
 	result["effects"] = []string{}
 	var binding admission.MachineSessionBinding
+	var preparation admission.PreparationObservation
 	var archivedSources map[string]admission.MachineSettlementFile
 	if len(leases) == 1 {
 		lease := leases[0]
@@ -145,7 +147,7 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 		if err != nil {
 			return result, err
 		}
-		binding, archivedSources = audit.Binding(), audit.Sources
+		binding, archivedSources, preparation = audit.Binding(), audit.Sources, audit.Preparation()
 	}
 	if !validCodeOnlyName(binding.SessionID) || !validCodeOnlyName(filepath.Base(binding.WorktreePath)) ||
 		binding.ProjectDir != current.ProjectDir || !strings.HasPrefix(binding.ProjectDir, filepath.Join(host, "controls")+string(os.PathSeparator)) {
@@ -157,7 +159,27 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 			return result, errors.New("original Worker checkout still exists or its removal is unknown")
 		}
 	}
-	sources, err := codeOnlyBranchWitness(ctx, binding)
+	var control worktree.TaskControl
+	controlRef, err := loopruntime.ReadSessionReadbackFile(filepath.Join(filepath.Dir(binding.ProjectDir), "control.json"), &control)
+	if err != nil {
+		return result, err
+	}
+	if len(leases) == 1 {
+		observed, err := admission.ReadMachinePreparations(dir, control.Preparation)
+		if err != nil {
+			return result, err
+		}
+		preparation = observed[control.Preparation]
+	}
+	if !codeOnlyControlMatches(control, binding, preparation, machineOwner, host, goal, generation) {
+		return result, errors.New("original code-only task preparation or control repository differs")
+	}
+	if err := loopruntime.VerifySessionReadbackFiles(map[string]loopruntime.SessionReadbackFileRef{
+		"task": {Path: control.Task.Path, SHA256: control.Task.SHA256},
+	}); err != nil {
+		return result, err
+	}
+	sources, err := codeOnlyBranchWitness(ctx, binding, control)
 	if err != nil {
 		return result, err
 	}
@@ -211,7 +233,12 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 			if err != nil || !absent {
 				return errors.Join(errors.New("original code-only process group is running or unknown"), err)
 			}
-			fresh, err := codeOnlyBranchWitness(ctx, *lease.Binding)
+			if err := loopruntime.VerifySessionReadbackFiles(map[string]loopruntime.SessionReadbackFileRef{
+				"control": controlRef, "task": {Path: control.Task.Path, SHA256: control.Task.SHA256},
+			}); err != nil {
+				return err
+			}
+			fresh, err := codeOnlyBranchWitness(ctx, *lease.Binding, control)
 			if err != nil {
 				return err
 			}
@@ -259,7 +286,22 @@ func validCodeOnlyName(name string) bool {
 	return name != "." && name != ".." && name != "" && filepath.Base(name) == name && !strings.ContainsAny(name, "\\/")
 }
 
-func codeOnlyBranchWitness(ctx context.Context, b admission.MachineSessionBinding) (map[string]admission.MachineSettlementFile, error) {
+func codeOnlyControlMatches(control worktree.TaskControl, binding admission.MachineSessionBinding, preparation admission.PreparationObservation,
+	machineOwner, host string, goal loopruntime.SessionReadbackFileRef, generation hostGeneration) bool {
+	source := preparation.Source
+	fields := source.Bindings
+	return control.Status == "prepared" && control.ControlRoot == binding.ProjectDir && filepath.IsAbs(control.Repository) &&
+		preparation.Reference == control.Preparation && preparation.Reference.ID == binding.ContextID &&
+		preparation.Owner == machineOwner && preparation.ContextID == binding.ContextID &&
+		preparation.OrderID == binding.OrderID && preparation.Runtime == binding.Runtime &&
+		preparation.Promoted && preparation.SessionBound && source.Purpose == "task-preparation" &&
+		fields["control_root"] == control.ControlRoot && fields["repository"] == control.Repository && fields["head"] == control.Head &&
+		fields["task_path"] == control.Task.Path && fields["task_sha256"] == control.Task.SHA256 &&
+		fields["host_root"] == host && fields["goal_path"] == goal.Path && fields["goal_sha256"] == goal.SHA256 &&
+		fields["execution_binary"] == generation.Binary+"/"+generation.SHA
+}
+
+func codeOnlyBranchWitness(ctx context.Context, b admission.MachineSessionBinding, control worktree.TaskControl) (map[string]admission.MachineSettlementFile, error) {
 	runtimeDir := filepath.Join(b.ProjectDir, ".noodle")
 	var snapshot struct {
 		State state.State `json:"state"`
@@ -289,16 +331,22 @@ func codeOnlyBranchWitness(ctx context.Context, b admission.MachineSessionBindin
 		return nil, err
 	}
 	branch := "refs/heads/" + attempt.WorktreeName
-	var control worktree.TaskControl
-	if _, err := loopruntime.ReadSessionReadbackFile(filepath.Join(filepath.Dir(b.ProjectDir), "control.json"), &control); err != nil ||
-		control.Status != "prepared" || control.ControlRoot != b.ProjectDir || !filepath.IsAbs(control.Repository) {
-		return nil, errors.Join(errors.New("original code-only control repository differs"), err)
-	}
 	command := exec.CommandContext(ctx, "git", "-C", control.Repository, "rev-parse", "--verify", "--end-of-options", branch+"^{commit}")
 	command.Env = retirementGitEnvironment()
 	raw, err := command.Output()
 	if err != nil || !dispatch.unstarted(b, strings.TrimSpace(string(raw))) {
 		return nil, errors.Join(errors.New("original code-only branch or pre-creation outcome is unavailable"), err)
+	}
+	list := exec.CommandContext(ctx, "git", "-C", control.Repository, "worktree", "list", "--porcelain", "-z")
+	list.Env = retirementGitEnvironment()
+	listing, err := list.Output()
+	if err != nil || !strings.HasPrefix(string(listing), "worktree ") {
+		return nil, errors.Join(errors.New("original code-only worktree registration unavailable"), err)
+	}
+	entries := strings.Split(string(listing), "\x00")
+	if slices.Contains(entries, "worktree "+b.WorktreePath) || slices.Contains(entries, "worktree "+dispatch.Target) ||
+		slices.Contains(entries, "branch "+branch) {
+		return nil, errors.New("original code-only Worker checkout is still registered")
 	}
 	return map[string]admission.MachineSettlementFile{
 		"unstarted_dispatch": {Path: ref.Path, SHA256: ref.SHA256},
