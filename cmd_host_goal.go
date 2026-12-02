@@ -280,8 +280,15 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 		return fail(err)
 	}
 	defer lock.Close()
-	var selected goalHostSelection
-	historical := false
+	var selected, current goalHostSelection
+	historicalIndex := -1
+	saveSelection := func() error {
+		if historicalIndex >= 0 {
+			current.Previous[historicalIndex] = selected
+			return saveGoalHostSelection(selectionFile, current)
+		}
+		return saveGoalHostSelection(selectionFile, selected)
+	}
 	raw, err := os.ReadFile(selectionFile)
 	exists := err == nil
 	if exists {
@@ -292,23 +299,23 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 			return fail(errors.New("original Goal Host selection binding changed"))
 		}
 		if operation != nil && !sameGoalOperation(selected.Operation, operation) {
-			for _, previous := range selected.Previous {
+			for index, previous := range selected.Previous {
 				if sameGoalOperation(previous.Operation, operation) {
-					selected, historical = previous, true
+					current, selected, historicalIndex = selected, previous, index
 					break
 				}
 			}
-			if !historical {
-				if selected.Phase != "ready" && selected.Phase != "retired" {
+			if historicalIndex < 0 {
+				// The original operation still owns its preparation, including
+				// a lost startup response. The new operation never replays it.
+				preparing := selected.Phase == "materializing" || selected.Phase == "prepared" || selected.Phase == "starting"
+				boundPreparation := preparing && selected.Schema == 2 && selected.Operation != nil &&
+					selected.Preparation.ID != "" && selected.Preparation.SHA256 != ""
+				if selected.Phase != "ready" && selected.Phase != "retired" && !boundPreparation {
 					return fail(errors.New("original Host creation is unresolved; new selection refused"))
 				}
-				if selected.Phase == "retired" {
-					next, err := requireCompletedHostRuntimeReleased(ctx, root, selected, binary)
-					if err != nil {
-						result.Next = next
-						return fail(err)
-					}
-				}
+				// A distinct operation gets its own Host and admission. The
+				// previous runtime stays with its original retirement owner.
 				previous := selected
 				previous.Previous = nil
 				selected = goalHostSelection{Previous: append(selected.Previous, previous)}
@@ -331,14 +338,14 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 		if selected.Phase == "ready" || selected.Phase == "starting" {
 			observation, readErr := goalHostResources(ctx, selected)
 			if readErr != nil {
-				if errors.Is(readErr, errGoalHostProfileReadback) || selected.Phase != "ready" || historical || !goalHostProcessAbsent(selected.Root) {
+				if errors.Is(readErr, errGoalHostProfileReadback) || selected.Phase != "ready" || historicalIndex >= 0 || !goalHostProcessAbsent(selected.Root) {
 					result.Status = "unknown"
 					result.Next = goalHostNext(selected.Noodle.Path, goalFile, newOperation)
 					return fail(fmt.Errorf("original Goal Host readback unavailable; no creation replay: %w", readErr))
 				}
 			}
 			if readErr != nil || observation.Admission.Status == "blocked" && observation.Admission.CanAccept != nil && !*observation.Admission.CanAccept {
-				if selected.Phase != "ready" || historical {
+				if selected.Phase != "ready" || historicalIndex >= 0 {
 					return fail(errors.New("original Host creation is unresolved or superseded; replacement refused"))
 				}
 				previous := selected
@@ -352,7 +359,7 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 					if resourceErr := reclaimGoalResident(selected.Root); resourceErr != nil {
 						previous.Fault += "; resident resources retained: " + resourceErr.Error()
 						selected.Fault = previous.Fault
-						if e := saveGoalHostSelection(selectionFile, selected); e != nil {
+						if e := saveSelection(); e != nil {
 							return fail(e)
 						}
 					}
@@ -372,7 +379,7 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 				}
 				if selected.Phase != "ready" {
 					selected.Phase = "ready"
-					if err = saveGoalHostSelection(selectionFile, selected); err != nil {
+					if err = saveSelection(); err != nil {
 						return fail(err)
 					}
 				}
@@ -412,7 +419,7 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 		}
 		// Persist the original nonce and planned root before that root exists.
 		// A lost result resumes this same intent, never another Host identity.
-		if e = saveGoalHostSelection(selectionFile, selected); e != nil {
+		if e = saveSelection(); e != nil {
 			return fail(e)
 		}
 	}
@@ -444,7 +451,7 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 		}
 		selected.Profile = profile.Profile
 		selected.Phase = "prepared"
-		if e = saveGoalHostSelection(selectionFile, selected); e != nil {
+		if e = saveSelection(); e != nil {
 			return fail(e)
 		}
 	}
@@ -454,7 +461,7 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 		return fail(err)
 	}
 	selected.Phase = "starting"
-	if err = saveGoalHostSelection(selectionFile, selected); err != nil {
+	if err = saveSelection(); err != nil {
 		return fail(err)
 	}
 	ctx = context.WithValue(ctx, goalPreparationContextKey{}, goalResidentAdmission{selected.Root, selected.Noodle, selected.Preparation})
@@ -474,7 +481,7 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 		return fail(errors.New("new Goal Host is not available for admission"))
 	}
 	selected.Phase = "ready"
-	if err = saveGoalHostSelection(selectionFile, selected); err != nil {
+	if err = saveSelection(); err != nil {
 		return fail(err)
 	}
 	result.Status = "ready"

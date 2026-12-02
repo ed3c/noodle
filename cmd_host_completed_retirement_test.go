@@ -92,22 +92,6 @@ func canonicalRetirementTemp(t *testing.T) string {
 	return dir
 }
 
-func TestCompletedHostAdmissionRequiresOriginalRetirementProof(t *testing.T) {
-	root := canonicalRetirementTemp(t)
-	selected := goalHostSelection{Root: root, Phase: "retired"}
-	ctx := context.Background()
-	if _, err := requireCompletedHostRuntimeReleased(ctx, root, selected, "noodle"); err != nil {
-		t.Fatal("retirement without completed-worker ownership must remain readable", err)
-	}
-	marker := filepath.Join(root, "empty-retirement.json")
-	if err := os.WriteFile(marker, []byte(`{"schema":1,"phase":"retired","intent":{"path":"/missing-original"}}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := requireCompletedHostRuntimeReleased(ctx, root, selected, "noodle"); err == nil {
-		t.Fatal("unproven prior retirement allowed a successor")
-	}
-}
-
 func TestCompletedHostHistoricalSelectionRequiresUniqueGenerationAndJournal(t *testing.T) {
 	root := canonicalRetirementTemp(t)
 	goalPath := filepath.Join(root, "goal.json")
