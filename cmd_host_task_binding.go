@@ -58,7 +58,7 @@ func originalHostTaskClient(project, requestFile, orderID, sessionID, operation 
 		r := selected.Current
 		req := hostRequest{Operation: operation, ProjectDir: project, RequestID: binding.RequestID,
 			ConfigPath: binding.ConfigPath, ConfigSHA256: binding.ConfigSHA256, Mode: binding.Mode,
-			BinarySHA256: binaryRef.SHA256, AdmissionSHA: binding.BinarySHA256, CleanupCompleted: binding.CleanupCompleted,
+			BinarySHA256: binaryRef.SHA256, AdmissionSHA: binding.BinarySHA256, CleanupCompleted: binding.CleanupCompleted, HoldHostRetirement: binding.HoldHostRetirement,
 			ReadbackOrderID: orderID, ReadbackSessionID: sessionID, ReadbackRequest: requestRef,
 			InstanceID: r.HostInstanceID, ContextID: r.ContextID}
 		return hostTaskClientBinding{Request: req, RequestRef: requestRef, ReceiptRef: selected.Sources["host_receipts"],
@@ -74,7 +74,7 @@ func originalHostTaskClient(project, requestFile, orderID, sessionID, operation 
 	if err != nil {
 		return bound, err
 	}
-	req := hostRequest{Operation: operation, ProjectDir: project, RequestID: binding.RequestID, ConfigPath: binding.ConfigPath, ConfigSHA256: binding.ConfigSHA256, Mode: binding.Mode, BinarySHA256: binding.BinarySHA256, CleanupCompleted: binding.CleanupCompleted, ReadbackOrderID: orderID, ReadbackSessionID: sessionID, ReadbackRequest: requestRef}
+	req := hostRequest{Operation: operation, ProjectDir: project, RequestID: binding.RequestID, ConfigPath: binding.ConfigPath, ConfigSHA256: binding.ConfigSHA256, Mode: binding.Mode, BinarySHA256: binding.BinarySHA256, CleanupCompleted: binding.CleanupCompleted, HoldHostRetirement: binding.HoldHostRetirement, ReadbackOrderID: orderID, ReadbackSessionID: sessionID, ReadbackRequest: requestRef}
 	count := 0
 	var original hostReceipt
 	for _, receipt := range receipts {
@@ -163,7 +163,7 @@ func (h *noodleHost) originalTaskContext(req hostRequest) (*hostContext, map[str
 		}
 		environmentSHA = p.Owners[binding.RequestID].EnvironmentSHA
 	}
-	if ref != req.ReadbackRequest || binding.Schema != 1 || binding.Operation != "attach" || binding.HostDir != h.controlRoot() || binding.ProjectDir != req.ProjectDir || binding.RequestID != req.RequestID || binding.BinarySHA256 != admissionSHA || binding.ConfigPath != req.ConfigPath || binding.ConfigSHA256 != req.ConfigSHA256 || binding.Mode != req.Mode || binding.CleanupCompleted != req.CleanupCompleted || binding.EnvironmentSHA256 != environmentSHA {
+	if ref != req.ReadbackRequest || binding.Schema != 1 || binding.Operation != "attach" || binding.HostDir != h.controlRoot() || binding.ProjectDir != req.ProjectDir || binding.RequestID != req.RequestID || binding.BinarySHA256 != admissionSHA || binding.ConfigPath != req.ConfigPath || binding.ConfigSHA256 != req.ConfigSHA256 || binding.Mode != req.Mode || binding.CleanupCompleted != req.CleanupCompleted || binding.HoldHostRetirement != req.HoldHostRetirement || binding.EnvironmentSHA256 != environmentSHA {
 		return nil, nil, fmt.Errorf("original Host request source differs")
 	}
 	sources["original_request"] = ref

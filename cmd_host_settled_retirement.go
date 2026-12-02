@@ -38,6 +38,20 @@ func observeRetirementResources(ctx context.Context, root string, generation hos
 	return raw, identity, false, err
 }
 
+func checkSettledRetirementScope(owners map[string]hostTaskOwner, commits []string, expected string, apply bool) error {
+	if expected != "" && (len(owners) != 1 || !slices.Equal(commits, []string{expected})) {
+		return errors.New("original retirement scope is not one settlement with the expected commit")
+	}
+	if apply && expected == "" {
+		for _, owner := range owners {
+			if owner.Original.HoldHostRetirement || owner.Current.HoldHostRetirement {
+				return errors.New("original owner holds retirement pending commit verification")
+			}
+		}
+	}
+	return nil
+}
+
 const legacyCompletedDetachRole = "legacy_completed_detach"
 
 type legacyCompletedDetachWitness struct {

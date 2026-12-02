@@ -78,6 +78,9 @@ func readSelectedCodeTask(library, goalPath, instance, requestPath string) (task
 	if err != nil {
 		return task, err
 	}
+	if native.HoldHostRetirement {
+		return task, errors.New("original owner holds retirement pending commit verification")
+	}
 	if task.request.Path != requestPath || native.Status != "accepted" || native.RequiredHostInstanceID != instance ||
 		!native.CleanupCompleted || native.PriorRequest != nil {
 		return task, errors.New("original code-only request is not the exact accepted Host binding")
@@ -88,6 +91,7 @@ func readSelectedCodeTask(library, goalPath, instance, requestPath string) (task
 	}
 	task.owner = bound.Current
 	if bound.Request != task.request || bound.HostRoot != task.selected.Root || bound.GenerationDir != task.generation.Directory ||
+		bound.Original.HoldHostRetirement || task.owner.HoldHostRetirement ||
 		bound.Original.HostInstanceID != instance || task.owner.HostInstanceID != instance ||
 		task.owner.HostPID != task.generation.Process.PID || !validPoolID(task.owner.ContextID) {
 		return task, errors.New("original code-only active ownership changed")

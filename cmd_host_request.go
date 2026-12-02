@@ -33,6 +33,7 @@ type hostRequestBinding struct {
 	Status                 string                `json:"status"`
 	HostDir                string                `json:"host_dir"`
 	CleanupCompleted       bool                  `json:"cleanup_completed,omitempty"`
+	HoldHostRetirement     bool                  `json:"hold_host_retirement,omitempty"`
 }
 
 func bindHostRequest(req *hostRequest) (*hostRequestBinding, func(), error) {
@@ -81,9 +82,10 @@ func bindHostRequest(req *hostRequest) (*hostRequestBinding, func(), error) {
 			req.ConfigPath = binding.ConfigPath
 			req.Mode = binding.Mode
 			req.CleanupCompleted = binding.CleanupCompleted
+			req.HoldHostRetirement = binding.HoldHostRetirement
 			return &binding, unlock, nil
 		}
-		if binding.Operation != req.Operation || binding.ConfigSHA256 != req.ConfigSHA256 || binding.ConfigPath != req.ConfigPath || binding.Mode != req.Mode || binding.CleanupCompleted != req.CleanupCompleted {
+		if binding.Operation != req.Operation || binding.ConfigSHA256 != req.ConfigSHA256 || binding.ConfigPath != req.ConfigPath || binding.Mode != req.Mode || binding.CleanupCompleted != req.CleanupCompleted || binding.HoldHostRetirement != req.HoldHostRetirement {
 			return fail(errors.New("original native request binding changed"))
 		}
 		if binding.Status != "busy" {
@@ -115,7 +117,7 @@ func bindHostRequest(req *hostRequest) (*hostRequestBinding, func(), error) {
 		if err != nil {
 			return fail(err)
 		}
-		binding = hostRequestBinding{RequiredHostInstanceID: req.RequiredHostInstanceID, Schema: 1, RequestID: id, Operation: req.Operation, ProjectDir: req.ProjectDir, ConfigPath: req.ConfigPath, ConfigSHA256: req.ConfigSHA256, Mode: req.Mode, BinarySHA256: req.BinarySHA256, HostDir: req.HostDir, CleanupCompleted: req.CleanupCompleted}
+		binding = hostRequestBinding{RequiredHostInstanceID: req.RequiredHostInstanceID, Schema: 1, RequestID: id, Operation: req.Operation, ProjectDir: req.ProjectDir, ConfigPath: req.ConfigPath, ConfigSHA256: req.ConfigSHA256, Mode: req.Mode, BinarySHA256: req.BinarySHA256, HostDir: req.HostDir, CleanupCompleted: req.CleanupCompleted, HoldHostRetirement: req.HoldHostRetirement}
 	}
 	binding.EnvironmentSHA256 = hostDigest([]byte(strings.Join(req.Environment, "\x00")))
 	binding.Status = "pending"
@@ -158,7 +160,7 @@ func hostReceiptMatches(req hostRequest, r hostReceipt) bool {
 		return false
 	}
 	if req.RequestID != "" {
-		return req.RequestID == r.RequestID && req.ConfigSHA256 == r.ConfigSHA256 && req.ConfigPath == r.ConfigPath && req.Mode == r.Mode && req.CleanupCompleted == r.CleanupCompleted
+		return req.RequestID == r.RequestID && req.ConfigSHA256 == r.ConfigSHA256 && req.ConfigPath == r.ConfigPath && req.Mode == r.Mode && req.CleanupCompleted == r.CleanupCompleted && req.HoldHostRetirement == r.HoldHostRetirement
 	}
 	if req.ContextID != "" {
 		return req.ContextID == r.ContextID && req.InstanceID == r.HostInstanceID
@@ -222,6 +224,10 @@ func callHost(ctx context.Context, req hostRequest) hostResponse {
 		}
 		managedOpenShell = cfg.Runtime.OpenShell.Profile != ""
 		req.Mode = cfg.Mode
+		if req.HoldHostRetirement && (!managedOpenShell || req.Operation != "attach" || req.Mode != "manual" ||
+			!req.CleanupCompleted || req.RequiredHostInstanceID == "" || len(cfg.Runtime.AdmittedOrders) == 0) {
+			return hostError("refused", errors.New("retirement hold requires a bound manual OpenShell task with completed cleanup"))
+		}
 		if req.Operation != "status" {
 			req.ConfigSHA256 = hostDigest(data)
 			req.Environment = os.Environ()
@@ -351,6 +357,9 @@ func callHost(ctx context.Context, req hostRequest) hostResponse {
 		} else if !os.IsNotExist(statErr) {
 			return hostError("unknown_effect", statErr)
 		}
+	}
+	if req.HoldHostRetirement && response.Status == "ok" && !response.HoldHostRetirement {
+		return hostError("unknown_effect", errors.New("original native receipt omitted its bound retirement hold"))
 	}
 	if requestBinding != nil && req.Operation != "status" && req.Operation != "cleanup" {
 		requestBinding.Status = "pending"

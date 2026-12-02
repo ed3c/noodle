@@ -97,6 +97,13 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 		(pool.Active != instance && !fenced) || len(pool.Owners) != 1 {
 		return result, errors.Join(errors.New("code-only retirement requires one isolated original Host owner"), err)
 	}
+	var owner hostTaskOwner
+	for _, owner = range pool.Owners {
+	}
+	current := owner.Current
+	if owner.Original.HoldHostRetirement || current.HoldHostRetirement {
+		return result, errors.New("original owner holds retirement pending commit verification")
+	}
 	for _, other := range pool.Generations {
 		absent, err := other.Process.GroupAbsent()
 		if err != nil || !absent {
@@ -114,10 +121,6 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 	if err != nil {
 		return result, err
 	}
-	var owner hostTaskOwner
-	for _, owner = range pool.Owners {
-	}
-	current := owner.Current
 	if owner.MaintenanceHold != "" || current.HostInstanceID != instance || current.HostDir != host ||
 		current.HostPID != generation.Process.PID || current.BinarySHA256 != generation.SHA ||
 		current.BinaryPath != generation.Binary || !validPoolID(current.ContextID) {

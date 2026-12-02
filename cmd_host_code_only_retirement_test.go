@@ -98,6 +98,49 @@ func TestCodeOnlyRetirementPublishesOnlyOriginalGoalRowAfterNewDispatch(t *testi
 	}
 }
 
+func TestCodeOnlyRetirementRefusesOriginalSettlementHold(t *testing.T) {
+	owner, goal, budget, host, _ := emptyRetirementControllerFixture(t, "missing-witness")
+	settleRetirementFixtureWorker(t, host, budget)
+	var selected hostReceipt
+	if err := updateHostPool(host.controlRoot(), func(pool *hostPool) error {
+		for id, task := range pool.Owners {
+			task.Original.HoldHostRetirement, task.Current.HoldHostRetirement = true, true
+			selected = task.Current
+			pool.Owners[id] = task
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request := filepath.Join(owner, "held-request.json")
+	writeOwnerJSON(t, request, hostRequestBinding{
+		Schema: 1, Operation: "attach", Status: "accepted", HostDir: host.controlRoot(),
+		ProjectDir: selected.ProjectDir, RequestID: selected.RequestID, RequiredHostInstanceID: host.instanceID,
+		CleanupCompleted: true, HoldHostRetirement: true,
+	})
+	initial := budget.Snapshot().MachineCapacity.Leases
+	for name, retire := range map[string]func() (map[string]any, error){
+		"offline": func() (map[string]any, error) {
+			return retireCodeOnlyHost(t.Context(), owner, goal, host.instanceID, host.binaryPath, nil, true)
+		},
+		"selected": func() (map[string]any, error) {
+			return retireSelectedCodeOnlyHost(t.Context(), owner, goal, host.instanceID, host.binaryPath,
+				request, "original-attempt", "original-session", nil, true)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, err := retire()
+			if err == nil || !strings.Contains(err.Error(), "holds retirement") || result["status"] != "refused" {
+				t.Fatal("code-only path did not preserve the original held settlement", result, err)
+			}
+			pool, err := readHostPool(host.controlRoot())
+			if err != nil || pool.Active != host.instanceID || budget.Snapshot().MachineCapacity.Leases != initial {
+				t.Fatal("code-only refusal altered the held Host or lease", pool, err)
+			}
+		})
+	}
+}
+
 func TestCodeOnlyRetirementDiscriminatesCreationAndDeliverables(t *testing.T) {
 	binding := admission.MachineSessionBinding{
 		ContextID: "context", OrderID: "order", AttemptID: "canonical", SessionID: "session", Runtime: "openshell",

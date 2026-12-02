@@ -52,7 +52,7 @@ func poolBindingCompatible(root string, b hostRequestBinding, caller string) boo
 		}
 		return false
 	}
-	req := hostRequest{ProjectDir: b.ProjectDir, RequestID: b.RequestID, ConfigPath: b.ConfigPath, ConfigSHA256: b.ConfigSHA256, Mode: b.Mode, CleanupCompleted: b.CleanupCompleted}
+	req := hostRequest{ProjectDir: b.ProjectDir, RequestID: b.RequestID, ConfigPath: b.ConfigPath, ConfigSHA256: b.ConfigSHA256, Mode: b.Mode, CleanupCompleted: b.CleanupCompleted, HoldHostRetirement: b.HoldHostRetirement}
 	if owner.Original.BinarySHA256 != b.BinarySHA256 || !hostReceiptMatches(req, owner.Original) {
 		return false
 	}

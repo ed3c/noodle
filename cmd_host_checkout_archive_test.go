@@ -4,13 +4,18 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/poteto/noodle/config"
+	"github.com/poteto/noodle/internal/admission"
 	"github.com/poteto/noodle/internal/execution"
+	"github.com/poteto/noodle/loop"
 	"github.com/poteto/noodle/worktree/archive"
 )
 
@@ -128,5 +133,92 @@ func TestHostCheckoutArchivePinsWorktrunkWithoutReplacingLegacyPolicy(t *testing
 	}
 	if pinned.Path == legacy.Path || pinned.Config.StateDir != legacy.Config.StateDir {
 		t.Fatalf("policy location lost the original archive owner: %+v", pinned)
+	}
+}
+
+func TestHeldGoalHostKeepsCheckoutArchiveAndExplicitCleanup(t *testing.T) {
+	ctx := context.Background()
+	root := preparationRepository(t)
+	req := hostTestRequest(t, root)
+	req.Environment = []string{"HOME=" + t.TempDir(), "PATH=" + os.Getenv("PATH")}
+	req.CleanupCompleted = true
+	req.HoldHostRetirement = true
+	profile := hostDeferralProfile(t)
+	data := []byte(fmt.Sprintf("mode='manual'\n[server]\nenabled=false\n[runtime]\nadmitted_orders=['original-task']\n[runtime.openshell]\nprofile=%q\n", profile))
+	if err := os.WriteFile(filepath.Join(root, config.DefaultConfigPath), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	req.ConfigSHA256 = hostDigest(data)
+	h := &noodleHost{prepareContext: fixtureTaskPreparation, dir: t.TempDir(), instanceID: "instance",
+		binaryPath: "/native/noodle", binarySHA: "test-binary", budget: admission.NewBudget(2), completed: make(chan string, 4)}
+	residents, err := admission.OpenResidents(h.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.residents = residents
+	h.residents.BindBudget(h.budget)
+	now := time.Now().Add(-time.Second)
+	for i := range 4 {
+		h.budget.Observe(admission.Sample{At: now.Add(time.Duration(i) * time.Millisecond), Pressure: admission.Normal}, nil)
+	}
+	var policy *archive.FileRef
+	h.newRuntime = func(_ string, _ string, _ config.Config, deps loop.Dependencies) hostRuntime {
+		if deps.CleanupCompleted {
+			policy = deps.CheckoutArchivePolicy
+		}
+		return &fakeHostRuntime{ready: make(chan struct{}), released: make(chan struct{})}
+	}
+	t.Cleanup(func() {
+		for _, c := range h.contexts {
+			if c.done != nil {
+				c.cancel()
+				h.finish(c, <-c.done)
+			}
+		}
+		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := h.residents.WaitClosed(wait); err != nil {
+			t.Error(err)
+		}
+		if h.openShell != nil {
+			if err := h.openShell.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	// Exercise attachment and explicit cleanup with the original OpenShell test
+	// fixture. The fake runtime exposes the terminal cause; the Loop's separate
+	// cleanup tests exercise the physical archive and worker lease settlement.
+	attached := h.attach(ctx, req)
+	if attached.Status != "ok" || !attached.HoldHostRetirement || !attached.CleanupCompleted || policy == nil {
+		t.Fatalf("held Goal lost its original checkout policy: %+v policy=%v", attached, policy)
+	}
+	if _, err := archive.LoadConfig(policy.Path); err != nil {
+		t.Fatal(err)
+	}
+	c := h.contexts[attached.ContextID]
+	cleanup := req
+	cleanup.Operation, cleanup.InstanceID = "cleanup", h.instanceID
+	if eligible := h.handle(ctx, cleanup); eligible.Status != "eligible" || !eligible.HoldHostRetirement {
+		t.Fatalf("original explicit cleanup unavailable: %+v", eligible)
+	}
+	cleanup.Apply = true
+	detached := h.handle(ctx, cleanup)
+	if detached.Status != "ok" || detached.ContextState != "detached" || !detached.HoldHostRetirement ||
+		detached.TerminalCause != loop.TerminalExplicitCleanup || len(h.contexts) != 0 {
+		t.Fatalf("held Goal did not finish explicit cleanup: %+v", detached)
+	}
+	h.rolling = &hostRolling{}
+	if h.shouldRetireCompletedGoal(c) {
+		t.Fatal("automatic Goal retirement was offered for the held receipt")
+	}
+	ordinary := *c
+	ordinary.receipt.HoldHostRetirement = false
+	if h.shouldRetireCompletedGoal(&ordinary) {
+		t.Fatal("another context's completion bypassed the original Goal hold")
+	}
+	h.receipts = []hostReceipt{ordinary.receipt}
+	if !h.shouldRetireCompletedGoal(&ordinary) {
+		t.Fatal("ordinary completed Goal retirement changed")
 	}
 }

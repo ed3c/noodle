@@ -300,7 +300,7 @@ func (h *noodleHost) attachRollingFromHold(ctx context.Context, req hostRequest,
 				if !known {
 					return errors.New("admission binary is outside the native version family")
 				}
-				r := hostReceipt{Schema: 1, Protocol: hostProtocol, HostPID: os.Getpid(), HostInstanceID: h.instanceID, ProjectDir: req.ProjectDir, Mode: req.Mode, ConfigPath: req.ConfigPath, ConfigSHA256: req.ConfigSHA256, BinaryPath: originalPath, BinarySHA256: originalSHA, RequestID: req.RequestID, HostDir: h.controlRoot(), CleanupCompleted: req.CleanupCompleted}
+				r := hostReceipt{Schema: 1, Protocol: hostProtocol, HostPID: os.Getpid(), HostInstanceID: h.instanceID, ProjectDir: req.ProjectDir, Mode: req.Mode, ConfigPath: req.ConfigPath, ConfigSHA256: req.ConfigSHA256, BinaryPath: originalPath, BinarySHA256: originalSHA, RequestID: req.RequestID, HostDir: h.controlRoot(), CleanupCompleted: req.CleanupCompleted, HoldHostRetirement: req.HoldHostRetirement}
 				owner = hostTaskOwner{AdmissionOnly: originalSHA != h.binarySHA || originalPath != h.binaryPath, Original: r, Current: r, EnvironmentSHA: hostDigest([]byte(strings.Join(req.Environment, "\x00")))}
 			}
 			if !exists {

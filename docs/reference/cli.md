@@ -46,6 +46,16 @@ noodle --project-dir /path/to/project host status --request-file /path/to/run/at
 同一請求重用同一個 `--request-file`。合法的新一輪使用不同檔案。
 回應遺失時，`status` 依原檔查詢該請求，不以相同設定的歷史結果代替。
 
+當 caller 必須在 context 結算後續行另一個原 Owner 工作，可以在原始 manual
+OpenShell task attach 同時指定 `--cleanup-completed`、`--hold-host-retirement` 與
+`--require-existing-instance`。原生能力 `completed_host_retirement_hold` 宣告此契約。
+原 request 和 status／cleanup 回執保留 `hold_host_retirement`。
+原 `host cleanup` 仍封存 checkout、結算 worker 租約並產生 detached 回執。
+Goal Host 持續保留給原 caller 的明確 `host retire-completed`，其資格採用原生驗證。
+帶有保留標記的 Host 必須由原 Owner 在回收時提供
+`--expected-settled-commit <SHA>`。Noodle 在 Host 鎖內驗證只有一個原 context
+及一筆符合該 SHA 的已封存結算。跨 context 的回收由其原 Owners 決定。
+
 `detach` 接受原 `--request-file`，以及 receipt 的 `--context-id` 和 `--instance-id`。
 Loop 確認沒有 worker、合併工作或待處理輸入後，才釋放 context。
 Host 等待 process、stream 與 watcher 結束，再移除該 context。其他 context 與主進程繼續運作。

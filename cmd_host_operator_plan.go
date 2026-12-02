@@ -193,7 +193,7 @@ func planHostOperatorMaintenance(ctx context.Context, path string) (hostOperator
 			continue
 		}
 		owner, exists := pool.Owners[receipt.RequestID]
-		identity := hostRequest{ProjectDir: receipt.ProjectDir, ConfigPath: receipt.ConfigPath, ConfigSHA256: receipt.ConfigSHA256, Mode: receipt.Mode, RequestID: receipt.RequestID, ContextID: receipt.ContextID, InstanceID: receipt.HostInstanceID, CleanupCompleted: receipt.CleanupCompleted}
+		identity := hostRequest{ProjectDir: receipt.ProjectDir, ConfigPath: receipt.ConfigPath, ConfigSHA256: receipt.ConfigSHA256, Mode: receipt.Mode, RequestID: receipt.RequestID, ContextID: receipt.ContextID, InstanceID: receipt.HostInstanceID, CleanupCompleted: receipt.CleanupCompleted, HoldHostRetirement: receipt.HoldHostRetirement}
 		// Lifecycle state can differ between the original history and pool after
 		// a failed finalization. Preserve both files; compare identity, not outcome.
 		if !exists || !hostReceiptMatches(identity, owner.Current) || owner.Current.HostPID != receipt.HostPID || owner.Current.BinaryPath != receipt.BinaryPath || owner.Current.BinarySHA256 != receipt.BinarySHA256 || receipt.BinarySHA256 != source.BinarySHA || receipt.HostInstanceID != source.Instance || receipt.HostPID != source.PID || !validPoolID(receipt.ContextID) || seen[receipt.ContextID] {

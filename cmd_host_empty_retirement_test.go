@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +16,9 @@ import (
 	"github.com/poteto/noodle/internal/admission"
 	"github.com/poteto/noodle/internal/lockfile"
 	"github.com/poteto/noodle/internal/procx"
+	"github.com/poteto/noodle/loop"
 	loopruntime "github.com/poteto/noodle/runtime"
+	"github.com/poteto/noodle/worktree/archive"
 )
 
 func emptyRetirementControllerFixture(t *testing.T, fault string) (string, string, *admission.Budget, *noodleHost, emptyHostRetirementNative) {
@@ -492,5 +495,172 @@ func TestEmptyHostRetirementSlowFenceNeverReturnsCapacity(t *testing.T) {
 	result, err := retireEmptyGoalHost(context.Background(), owner, goal, true, native)
 	if err == nil || result["status"] == "retired" || h.rolling.failure == "" || budget.Snapshot().MachineCapacity.Leases != 1 {
 		t.Fatal("slow pool transaction became a false completed retirement", result, err)
+	}
+}
+
+func settleRetirementFixtureWorker(t *testing.T, h *noodleHost, budget *admission.Budget) string {
+	t.Helper()
+	repository := preparationRepository(t)
+	ctx := context.Background()
+	gitDir := filepath.Join(repository, ".git")
+	raw, err := retirementGit(ctx, gitDir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := strings.TrimSpace(string(raw))
+	const candidate = "refs/archive/original-worker"
+	const branch = "original-worker"
+	if err := retirementGit(ctx, gitDir, "update-ref", candidate, head).Run(); err != nil {
+		t.Fatal(err)
+	}
+	host := h.controlRoot()
+	pool, err := readHostPool(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, claim, _, err := budget.ReadPreparation(*pool.Generations[h.instanceID].Preparation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := admission.MachineSessionBinding{
+		ContextID: strings.Repeat("c", 32), ProjectDir: repository, OrderID: "original-order",
+		AttemptID: "original-attempt", SessionID: "original-session", Runtime: "openshell",
+		WorktreePath: filepath.Join(repository, ".worktrees", branch),
+	}
+	worker := admission.NewBudget(admission.DefaultWorkerLimit)
+	machine := filepath.Dir(budget.Snapshot().MachineCapacity.ReadbackSource)
+	if err := worker.BindMachineCapacity(machine, filepath.Join(host, "generation", h.instanceID)); err != nil {
+		t.Fatal(err)
+	}
+	worker.Register(binding.ContextID)
+	worker.BindResourceSource(binding.ContextID, binding.Runtime, func(string) (admission.ResourceClaim, error) { return claim, nil })
+	for i := claim.Policy.RecoverySamples; i >= 0; i-- {
+		worker.Observe(admission.Sample{At: time.Now().Add(-time.Duration(i) * time.Millisecond), Pressure: admission.Normal}, nil)
+	}
+	permit, err := worker.TryAcquireTask(binding.ContextID, binding.OrderID, binding.Runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer permit.Release()
+	if err = permit.StartResourceEffects(); err != nil {
+		t.Fatal(err)
+	}
+	if err = permit.BindSession(binding); err != nil {
+		t.Fatal(err)
+	}
+	leases, err := worker.MachineSessionLeases(binding.ContextID, binding.ProjectDir)
+	if err != nil || len(leases) != 1 {
+		t.Fatal("original Worker lease unavailable", leases, err)
+	}
+	permit.Release()
+	proof := admission.MachineReclamation{
+		Binding: binding, CheckoutOperation: "original-reclamation", RuntimeState: "retired",
+		NativeAttemptID: "original-native-attempt", SandboxID: "original-sandbox",
+		NativeDeletionOutcome: "DELETION_OUTCOME_COMPLETED", Sources: map[string]admission.MachineSettlementFile{},
+	}
+	if raw, err := retirementGit(ctx, gitDir, "worktree", "add", "-b", branch, binding.WorktreePath, head).CombinedOutput(); err != nil {
+		t.Fatalf("create original checkout fixture: %v: %s", err, raw)
+	}
+	linkPath := filepath.Join(binding.WorktreePath, ".git")
+	link, err := os.ReadFile(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, ok := strings.CutPrefix(strings.TrimSpace(string(link)), "gitdir: ")
+	if !ok || !filepath.IsAbs(admin) || !info.Mode().IsRegular() {
+		t.Fatal("original checkout Git link is invalid", linkPath)
+	}
+	branchRef := "refs/heads/" + branch
+	packet, err := json.Marshal(archive.CheckoutPacket{
+		Schema: 1, Phase: "verified", Pool: gitDir, CandidateRef: candidate,
+		Request: archive.CheckoutRequest{
+			Operation: proof.CheckoutOperation,
+			Identity:  archive.CheckoutIdentity{Repo: gitDir, Path: binding.WorktreePath, Registration: admin, Head: head, Ref: branchRef},
+		},
+		Source: archive.Source{Path: binding.WorktreePath, Head: head, Common: gitDir, Admin: admin, Branch: branchRef},
+		CheckoutLink: archive.Entry{
+			Kind: "file", Mode: uint32(info.Mode().Perm()), Size: info.Size(),
+			MtimeNS: info.ModTime().UnixNano(), Hash: hostDigest(link),
+			Metadata: archive.Metadata{Xattrs: map[string]string{}}, HasMetadata: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := retirementGit(ctx, gitDir, "worktree", "remove", binding.WorktreePath).CombinedOutput(); err != nil {
+		t.Fatalf("remove original checkout fixture: %v: %s", err, raw)
+	}
+	for role, data := range map[string][]byte{
+		"checkout_packet": packet, "checkout_removal": []byte("original checkout removed"),
+		"checkout_verification_release": []byte("original verification released"), "main_ack": []byte("original settlement accepted"),
+	} {
+		path := filepath.Join(repository, role+".json")
+		ref, err := retirementImmutableFile(path, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof.Sources[role] = admission.MachineSettlementFile(ref)
+	}
+	if err = worker.SettleMachineSession(leases[0], proof); err != nil {
+		t.Fatal(err)
+	}
+	requestID := strings.Repeat("d", 32)
+	receipt := hostReceipt{
+		HostInstanceID: h.instanceID, HostPID: os.Getpid(), HostDir: host, BinaryPath: h.binaryPath, BinarySHA256: h.binarySHA,
+		RequestID: requestID, ContextID: binding.ContextID, ProjectDir: repository, ContextState: "detached", TerminalCause: loop.TerminalAutoCompleted,
+	}
+	if err = updateHostPool(host, func(pool *hostPool) error {
+		pool.Owners[requestID] = hostTaskOwner{State: "terminal", Original: receipt, Current: receipt}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return head
+}
+
+func TestCompletedHostRetirementHoldRequiresExactScope(t *testing.T) {
+	owner, goal, budget, host, native := emptyRetirementControllerFixture(t, "none")
+	head := settleRetirementFixtureWorker(t, host, budget)
+	if err := updateHostPool(host.controlRoot(), func(pool *hostPool) error {
+		for id, task := range pool.Owners {
+			task.Original.HoldHostRetirement, task.Current.HoldHostRetirement = true, true
+			pool.Owners[id] = task
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	leases := budget.Snapshot().MachineCapacity.Leases
+	for _, expected := range []string{"", strings.Repeat("f", 40)} {
+		native.expectedSettledCommit = expected
+		result, err := retireCompletedGoalHost(context.Background(), owner, goal, host.instanceID, host.binaryPath, true, native)
+		if err == nil || result["status"] == "retired" {
+			t.Fatal("unbound retirement unexpectedly went through", result, err)
+		}
+		pool, err := readHostPool(host.controlRoot())
+		if err != nil || pool.Active != host.instanceID || budget.Snapshot().MachineCapacity.Leases != leases {
+			t.Fatal("unbound retirement changed original Host or reservation", pool, err)
+		}
+	}
+	native.expectedSettledCommit = head
+	plan, err := retireCompletedGoalHost(context.Background(), owner, goal, host.instanceID, host.binaryPath, false, native)
+	if err != nil || plan["status"] != "eligible" {
+		t.Fatal("exact settlement unavailable", plan, err)
+	}
+	next := plan["next"].(map[string]any)["argv"].([]string)
+	if !slices.Equal(next[len(next)-3:], []string{"--expected-settled-commit", head, "--apply"}) {
+		t.Fatal("native continuation did not preserve expected commit", next)
+	}
+	detached, err := retireCompletedGoalHost(context.Background(), owner, goal, host.instanceID, host.binaryPath, true, native)
+	if err != nil || detached["status"] != "retired" || detached["lease_returned"] != true {
+		t.Fatal("the exact original settlement did not retire", detached, err)
+	}
+	pool, err := readHostPool(host.controlRoot())
+	if err != nil || pool.Active != "" || budget.Snapshot().MachineCapacity.Leases != 0 {
+		t.Fatal("commit-scoped retirement did not close the original Host and lease", pool, err)
 	}
 }

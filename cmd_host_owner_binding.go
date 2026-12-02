@@ -44,7 +44,7 @@ func readHostOwnerBindingWithHold(requestFile, hold string) (*hostOwnerBinding, 
 	}
 	o, ok := p.Owners[b.RequestID]
 	req := hostRequest{ProjectDir: b.ProjectDir, RequestID: b.RequestID, ConfigPath: b.ConfigPath,
-		ConfigSHA256: b.ConfigSHA256, Mode: b.Mode, CleanupCompleted: b.CleanupCompleted}
+		ConfigSHA256: b.ConfigSHA256, Mode: b.Mode, CleanupCompleted: b.CleanupCompleted, HoldHostRetirement: b.HoldHostRetirement}
 	if !ok || o.MaintenanceHold != hold || !hostReceiptMatches(req, o.Original) ||
 		o.Original.HostDir != b.HostDir || o.Original.BinarySHA256 != b.BinarySHA256 || o.EnvironmentSHA != b.EnvironmentSHA256 {
 		return nil, fmt.Errorf("original admission differs from pool owner")

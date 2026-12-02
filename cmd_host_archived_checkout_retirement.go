@@ -279,7 +279,7 @@ func offerArchivedCheckoutRelease(ctx context.Context, p archivedCheckoutRetirem
 	}
 	r := p.OwnerBefore.Original
 	req := hostRequest{Operation: "round_prepare", ProjectDir: r.ProjectDir, RequestID: r.RequestID,
-		ConfigPath: r.ConfigPath, ConfigSHA256: r.ConfigSHA256, Mode: r.Mode, CleanupCompleted: r.CleanupCompleted,
+		ConfigPath: r.ConfigPath, ConfigSHA256: r.ConfigSHA256, Mode: r.Mode, CleanupCompleted: r.CleanupCompleted, HoldHostRetirement: r.HoldHostRetirement,
 		BinarySHA256: p.Generation.SHA, AdmissionSHA: r.BinarySHA256, AdoptCurrentProfile: true, ArchivedCheckoutRetirement: &archivedCheckoutRelease{Intent: intent, Attempt: attempt}}
 	raw, err := nativeHostRPC(ctx, p.Generation.Directory, req)
 	if err != nil {

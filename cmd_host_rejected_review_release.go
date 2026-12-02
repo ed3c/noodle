@@ -415,7 +415,7 @@ func applyRejectedReviewRoundRelease(ctx context.Context, p rejectedReviewReleas
 	result.Effects = append(result.Effects, "original_round_release_offered")
 	r := before.Original
 	request := hostRequest{Operation: "round_prepare", ProjectDir: r.ProjectDir, RequestID: r.RequestID,
-		ConfigPath: r.ConfigPath, ConfigSHA256: r.ConfigSHA256, Mode: r.Mode, CleanupCompleted: r.CleanupCompleted,
+		ConfigPath: r.ConfigPath, ConfigSHA256: r.ConfigSHA256, Mode: r.Mode, CleanupCompleted: r.CleanupCompleted, HoldHostRetirement: r.HoldHostRetirement,
 		BinarySHA256: p.Generation.SHA, AdmissionSHA: r.BinarySHA256, AdoptCurrentProfile: true}
 	raw, err := nativeHostRPC(ctx, p.Generation.Directory, request)
 	if err != nil {

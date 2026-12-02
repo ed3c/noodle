@@ -33,24 +33,25 @@ import (
 const hostProtocol = "noodle-host-v1"
 
 type hostReceipt struct {
-	Schema           int                `json:"schema"`
-	Protocol         string             `json:"protocol"`
-	HostPID          int                `json:"host_pid"`
-	HostInstanceID   string             `json:"host_instance_id"`
-	ContextID        string             `json:"context_id"`
-	ProjectDir       string             `json:"project_dir"`
-	ContextState     string             `json:"context_state"`
-	Mode             string             `json:"mode"`
-	ConfigPath       string             `json:"config_path"`
-	ConfigSHA256     string             `json:"config_sha256"`
-	BinaryPath       string             `json:"binary_path"`
-	BinarySHA256     string             `json:"binary_sha256"`
-	RequestID        string             `json:"request_id"`
-	HostDir          string             `json:"host_dir"`
-	CleanupCompleted bool               `json:"cleanup_completed,omitempty"`
-	TerminalCause    loop.TerminalCause `json:"terminal_cause,omitempty"`
-	AdmissionRefusal string             `json:"admission_refusal"`
-	OwnerBinding     *hostOwnerBinding  `json:"owner_binding,omitempty"`
+	Schema             int                `json:"schema"`
+	Protocol           string             `json:"protocol"`
+	HostPID            int                `json:"host_pid"`
+	HostInstanceID     string             `json:"host_instance_id"`
+	ContextID          string             `json:"context_id"`
+	ProjectDir         string             `json:"project_dir"`
+	ContextState       string             `json:"context_state"`
+	Mode               string             `json:"mode"`
+	ConfigPath         string             `json:"config_path"`
+	ConfigSHA256       string             `json:"config_sha256"`
+	BinaryPath         string             `json:"binary_path"`
+	BinarySHA256       string             `json:"binary_sha256"`
+	RequestID          string             `json:"request_id"`
+	HostDir            string             `json:"host_dir"`
+	CleanupCompleted   bool               `json:"cleanup_completed,omitempty"`
+	HoldHostRetirement bool               `json:"hold_host_retirement,omitempty"`
+	TerminalCause      loop.TerminalCause `json:"terminal_cause,omitempty"`
+	AdmissionRefusal   string             `json:"admission_refusal"`
+	OwnerBinding       *hostOwnerBinding  `json:"owner_binding,omitempty"`
 }
 
 type hostResponse struct {
@@ -83,6 +84,7 @@ type hostRequest struct {
 	ResidentID                 string                              `json:"resident_id,omitempty"`
 	Apply                      bool                                `json:"apply,omitempty"`
 	CleanupCompleted           bool                                `json:"cleanup_completed,omitempty"`
+	HoldHostRetirement         bool                                `json:"hold_host_retirement,omitempty"`
 	RequestFile                string                              `json:"-"`
 	HostDir                    string                              `json:"-"`
 	AdoptCurrentProfile        bool                                `json:"adopt_current_profile,omitempty"`
@@ -186,7 +188,7 @@ func newHostCmd(app *App) *cobra.Command {
 	}})
 	for _, operation := range []string{"attach", "once", "status", "detach"} {
 		var mode, contextID, instanceID, requiredInstanceID, configSHA, requestFile, configPath string
-		var cleanupCompleted, offlineReadback bool
+		var cleanupCompleted, holdHostRetirement, offlineReadback bool
 		child := &cobra.Command{Use: operation, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 			if offlineReadback {
 				if requestFile == "" || cmd.Flags().Changed("context-id") || cmd.Flags().Changed("instance-id") ||
@@ -198,7 +200,7 @@ func newHostCmd(app *App) *cobra.Command {
 			if cmd.Flags().Changed("require-existing-instance") && requiredInstanceID == "" {
 				return errors.New("required original Host instance is empty")
 			}
-			req := hostRequest{Operation: operation, ProjectDir: app.projectDir, Mode: mode, ContextID: contextID, InstanceID: instanceID, RequiredHostInstanceID: requiredInstanceID, ConfigPath: configPath, ConfigSHA256: configSHA, RequestFile: requestFile, CleanupCompleted: cleanupCompleted}
+			req := hostRequest{Operation: operation, ProjectDir: app.projectDir, Mode: mode, ContextID: contextID, InstanceID: instanceID, RequiredHostInstanceID: requiredInstanceID, ConfigPath: configPath, ConfigSHA256: configSHA, RequestFile: requestFile, CleanupCompleted: cleanupCompleted, HoldHostRetirement: holdHostRetirement}
 			response := callHost(cmd.Context(), req)
 			if err := json.NewEncoder(cmd.OutOrStdout()).Encode(response); err != nil {
 				return err
@@ -215,6 +217,7 @@ func newHostCmd(app *App) *cobra.Command {
 		}
 		if operation == "attach" {
 			child.Flags().BoolVar(&cleanupCompleted, "cleanup-completed", false, "Release completed task runtime automatically; preserve manual migration holds")
+			child.Flags().BoolVar(&holdHostRetirement, "hold-host-retirement", false, "Leave Goal Host retirement to its explicit owner after completed context cleanup")
 		}
 		if operation != "detach" {
 			child.Flags().StringVar(&mode, "mode", "", "Run mode")
@@ -251,7 +254,7 @@ func hostCapabilities(platform string) map[string]any {
 	if platform == "darwin" && procx.NativeFixtureControlAvailable() {
 		sourceService = 1
 	}
-	return map[string]any{"schema": 1, "protocol": hostProtocol, "stateless_fixture_recovery": 1, "resident_request_binding": 1, "restricted_host_maintenance": 1, "existing_instance_admission": 1, "unaccepted_admission_transfer_readback": 1, "native_consumer_leases": 1, "native_consumer_worktrees": 1, "shared_service_adapter": "stateless_fixtures_only", "completed_context_cleanup": 1, "completed_host_retirement": rolling, "selected_code_only_retirement": rolling, "settled_request_readback": rolling, "external_task_config": 1, "resident_force_after_grace": force, "local_task_interrupt_custody": 1, "codex_native_runtime": force, "safe_host_switch": 0, "rolling_host_version": rolling, "shared_worker_quota": rolling, "openshell_pool_owner": rolling, "openshell_custody_version": 5, "openshell_session_readback_observer": sourceService, "openshell_rejected_review_handoff_readback": sourceService, "openshell_rejected_review_handoff_release": sourceService, "openshell_rejected_review_handoff_adoption": sourceService, "openshell_session_archive_streams": 1, "source_service_restore": sourceService, "source_service_upgrade": sourceService, "openshell_custody_versions": []int{4, 5, 6, 7}, "openshell_credential_delivery": 1, "gateway_host_handover": 1, "gateway_custody_release": 3, "worker_admission_policy": admission.WorkerAdmissionPolicy, "machine_worker_admission": 1, "machine_admission_policy": admission.MachineAdmissionPolicy, "machine_native_sample": machineMonitor, "machine_filesystem_sample": rolling, "machine_pre_control_admission": 1, "machine_preparation_observation_window_seconds": int(admission.MaxPreparationObservationWindow / time.Second), "machine_gc_release": 1, "machine_safe_pause": 0, "local_task_branch_retention": 1, "offline_original_request_readback": 1, "openshell_archive_recovery_local_branch_cleanup": rolling}
+	return map[string]any{"schema": 1, "protocol": hostProtocol, "stateless_fixture_recovery": 1, "resident_request_binding": 1, "restricted_host_maintenance": 1, "existing_instance_admission": 1, "unaccepted_admission_transfer_readback": 1, "native_consumer_leases": 1, "native_consumer_worktrees": 1, "shared_service_adapter": "stateless_fixtures_only", "completed_context_cleanup": 1, "completed_host_retirement": rolling, "completed_host_retirement_hold": rolling, "completed_host_retirement_commit_scope": rolling, "selected_code_only_retirement": rolling, "settled_request_readback": rolling, "external_task_config": 1, "resident_force_after_grace": force, "local_task_interrupt_custody": 1, "codex_native_runtime": force, "safe_host_switch": 0, "rolling_host_version": rolling, "shared_worker_quota": rolling, "openshell_pool_owner": rolling, "openshell_custody_version": 5, "openshell_session_readback_observer": sourceService, "openshell_rejected_review_handoff_readback": sourceService, "openshell_rejected_review_handoff_release": sourceService, "openshell_rejected_review_handoff_adoption": sourceService, "openshell_session_archive_streams": 1, "source_service_restore": sourceService, "source_service_upgrade": sourceService, "openshell_custody_versions": []int{4, 5, 6, 7}, "openshell_credential_delivery": 1, "gateway_host_handover": 1, "gateway_custody_release": 3, "worker_admission_policy": admission.WorkerAdmissionPolicy, "machine_worker_admission": 1, "machine_admission_policy": admission.MachineAdmissionPolicy, "machine_native_sample": machineMonitor, "machine_filesystem_sample": rolling, "machine_pre_control_admission": 1, "machine_preparation_observation_window_seconds": int(admission.MaxPreparationObservationWindow / time.Second), "machine_gc_release": 1, "machine_safe_pause": 0, "local_task_branch_retention": 1, "offline_original_request_readback": 1, "openshell_archive_recovery_local_branch_cleanup": rolling}
 }
 
 func hostDirectory() (string, error) {
@@ -860,7 +863,8 @@ func (h *noodleHost) handle(ctx context.Context, req hostRequest) hostResponse {
 		if r.RequestID != req.RequestID {
 			continue
 		}
-		if r.ProjectDir != req.ProjectDir || r.ConfigSHA256 != req.ConfigSHA256 || r.ConfigPath != req.ConfigPath || r.Mode != req.Mode || r.CleanupCompleted != req.CleanupCompleted {
+		if r.ProjectDir != req.ProjectDir || r.ConfigSHA256 != req.ConfigSHA256 || r.ConfigPath != req.ConfigPath ||
+			r.Mode != req.Mode || r.CleanupCompleted != req.CleanupCompleted || r.HoldHostRetirement != req.HoldHostRetirement {
 			return hostError("refused", errors.New("request identity has conflicting bindings"))
 		}
 		c := h.contexts[r.ContextID]
@@ -871,6 +875,14 @@ func (h *noodleHost) handle(ctx context.Context, req hostRequest) hostResponse {
 			return hostResponse{r, "unknown_effect", "original request has an unresolved context"}
 		}
 		return hostReceiptResult(r)
+	}
+	if req.HoldHostRetirement {
+		binding, _, err := admissionBinding(req)
+		if err != nil || req.Operation != "attach" || req.Mode != "manual" || !req.CleanupCompleted ||
+			h.rolling == nil || req.ReadbackRequest.Path == "" || req.RequiredHostInstanceID != h.instanceID ||
+			binding.HostDir != h.controlRoot() || binding.RequiredHostInstanceID != h.instanceID {
+			return hostError("refused", errors.New("retirement hold requires the original bound manual cleanup admission"))
+		}
 	}
 	if h.blocked {
 		return h.recordAdmissionRefusal(req, hostError("unknown_effect", errors.New("prior active or failed context requires readback; attach refused")))

@@ -154,7 +154,7 @@ func readSessionObserverFrame(ctx context.Context, owner *hostOwnerBinding, requ
 
 func validateSessionObserverResources(owner *hostOwnerBinding, status hostResponse, raw json.RawMessage, spec loopruntime.OpenShellGatewaySpec, resident *admission.Resident) error {
 	r := owner.Current
-	if status.Schema != 1 || status.Protocol != hostProtocol || status.Mode != r.Mode || status.ConfigPath != r.ConfigPath || status.CleanupCompleted != r.CleanupCompleted || status.Status != "ok" || status.Error != "" || status.ContextState != "active" || status.HostPID != r.HostPID || status.HostInstanceID != r.HostInstanceID || status.ContextID != r.ContextID || status.RequestID != r.RequestID || status.ProjectDir != r.ProjectDir || status.HostDir != owner.HostRoot || status.BinaryPath != owner.ExecutionBinary.Path || status.BinarySHA256 != owner.ExecutionBinary.SHA256 || status.ConfigSHA256 != r.ConfigSHA256 {
+	if status.Schema != 1 || status.Protocol != hostProtocol || status.Mode != r.Mode || status.ConfigPath != r.ConfigPath || status.CleanupCompleted != r.CleanupCompleted || status.HoldHostRetirement != r.HoldHostRetirement || status.Status != "ok" || status.Error != "" || status.ContextState != "active" || status.HostPID != r.HostPID || status.HostInstanceID != r.HostInstanceID || status.ContextID != r.ContextID || status.RequestID != r.RequestID || status.ProjectDir != r.ProjectDir || status.HostDir != owner.HostRoot || status.BinaryPath != owner.ExecutionBinary.Path || status.BinarySHA256 != owner.ExecutionBinary.SHA256 || status.ConfigSHA256 != r.ConfigSHA256 {
 		return fmt.Errorf("original session Host status binding differs")
 	}
 	var resource sessionObserverResources
