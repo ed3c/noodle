@@ -14,6 +14,17 @@ import (
 	loopruntime "github.com/poteto/noodle/runtime"
 )
 
+func TestSettledRetirementScopeRequiresOneOwnerForSelectedCommit(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	owners := map[string]hostTaskOwner{"original": {}, "other": {}}
+	if err := checkSettledRetirementScope(owners, []string{commit}, "", true); err != nil {
+		t.Fatalf("ordinary retirement was incorrectly restricted to one owner: %v", err)
+	}
+	if err := checkSettledRetirementScope(owners, []string{commit}, commit, true); err == nil {
+		t.Fatal("explicit commit accepted multiple owners")
+	}
+}
+
 func TestLegacyCompletedDetachRequiresTheOriginalSettledWorker(t *testing.T) {
 	root := canonicalRetirementTemp(t)
 	instance, contextID, requestID := strings.Repeat("a", 32), strings.Repeat("b", 32), strings.Repeat("c", 32)

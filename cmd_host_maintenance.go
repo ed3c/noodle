@@ -111,7 +111,7 @@ func (g *hostMaintenanceGate) rememberAdmission(req hostRequest) error {
 	if req.BinarySHA256 != b.Source.SHA {
 		return errors.New("maintenance admission executable is outside the original legacy owner")
 	}
-	row := hostRequestBinding{Schema: 1, RequestID: req.RequestID, Operation: req.Operation, ProjectDir: req.ProjectDir, ConfigPath: req.ConfigPath, ConfigSHA256: req.ConfigSHA256, Mode: req.Mode, BinarySHA256: req.BinarySHA256, EnvironmentSHA256: hostDigest([]byte(strings.Join(req.Environment, "\x00"))), Status: "busy", HostDir: g.root, CleanupCompleted: req.CleanupCompleted}
+	row := hostRequestBinding{Schema: 1, RequestID: req.RequestID, Operation: req.Operation, ProjectDir: req.ProjectDir, ConfigPath: req.ConfigPath, ConfigSHA256: req.ConfigSHA256, Mode: req.Mode, BinarySHA256: req.BinarySHA256, EnvironmentSHA256: hostDigest([]byte(strings.Join(req.Environment, "\x00"))), Status: "busy", HostDir: g.root, CleanupCompleted: req.CleanupCompleted, HoldHostRetirement: req.HoldHostRetirement}
 	raw, err := json.Marshal(row)
 	if err != nil {
 		return err

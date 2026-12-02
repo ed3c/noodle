@@ -75,7 +75,16 @@ func validateSourcePolicyHold(p hostMaintenancePlan) error {
 	return validateSourcePolicyPlan(p)
 }
 
-func validateSourcePolicyPlan(p hostMaintenancePlan) error {
+type sourceEvidenceVerifier func(hostMaintenancePlan, hostOperatorPlan) error
+
+func verifySourcePolicyEvidence(p hostMaintenancePlan, op hostOperatorPlan, readers ...sourceEvidenceVerifier) error {
+	if len(readers) != 0 {
+		return readers[0](p, op)
+	}
+	return verifySourcePolicyHoldFiles(op)
+}
+
+func validateSourcePolicyPlan(p hostMaintenancePlan, readers ...sourceEvidenceVerifier) error {
 	digest := p.PlanSHA
 	p.PlanSHA = ""
 	raw, err := json.Marshal(p)
@@ -88,6 +97,7 @@ func validateSourcePolicyPlan(p hostMaintenancePlan) error {
 	if p.SourcePolicy.Operation != "operator-service-upgrade" && p.SourcePolicy.Base != nil {
 		return errors.New("original Source maintenance cannot accept upgrade provenance")
 	}
+	p.PlanSHA = digest
 	op, err := readSourcePolicySnapshot(p.SourcePolicy.Snapshot)
 	if err != nil {
 		return err
@@ -108,7 +118,7 @@ func validateSourcePolicyPlan(p hostMaintenancePlan) error {
 			return err
 		}
 	} else if p.SourcePolicy.Operation == "operator-service-upgrade" {
-		if err := validateSourceServiceUpgradePlan(p, op); err != nil {
+		if err := validateSourceServiceUpgradePlan(p, op, readers...); err != nil {
 			return err
 		}
 	} else {

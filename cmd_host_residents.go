@@ -73,6 +73,7 @@ func newHostResidentsCmd(app *App) *cobra.Command {
 				req.ConfigPath = original.ConfigPath
 				req.Mode = original.Mode
 				req.CleanupCompleted = original.CleanupCompleted
+				req.HoldHostRetirement = original.HoldHostRetirement
 				req.BinarySHA256 = original.BinarySHA256
 				dir = original.HostDir
 			}

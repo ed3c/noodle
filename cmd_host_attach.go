@@ -117,6 +117,10 @@ func (h *noodleHost) attachContinuation(ctx context.Context, req hostRequest, co
 	if remote {
 		return hostError("refused", errors.New("shared host does not support remote runtimes without confirmed remote completion"))
 	}
+	if req.HoldHostRetirement && (!req.CleanupCompleted || cfg.Mode != "manual" ||
+		cfg.Runtime.OpenShell.Profile == "" || len(cfg.Runtime.AdmittedOrders) == 0) {
+		return hostError("refused", errors.New("retirement hold requires a bound manual OpenShell task with completed cleanup"))
+	}
 	var selectedOpenShell *loopruntime.OpenShellProfile
 	if cfg.Runtime.OpenShell.Profile != "" {
 		selectedOpenShell, err = h.prepareOpenShell(cfg.Runtime.OpenShell.Profile)
@@ -128,7 +132,7 @@ func (h *noodleHost) attachContinuation(ctx context.Context, req hostRequest, co
 	r := hostReceipt{Schema: 1, Protocol: hostProtocol, HostPID: os.Getpid(), HostInstanceID: h.instanceID,
 		ContextID: id, ProjectDir: req.ProjectDir, ContextState: "active", Mode: cfg.Mode,
 		ConfigPath: req.ConfigPath, ConfigSHA256: req.ConfigSHA256, BinaryPath: h.binaryPath,
-		BinarySHA256: h.binarySHA, RequestID: req.RequestID, HostDir: h.controlRoot(), CleanupCompleted: req.CleanupCompleted}
+		BinarySHA256: h.binarySHA, RequestID: req.RequestID, HostDir: h.controlRoot(), CleanupCompleted: req.CleanupCompleted, HoldHostRetirement: req.HoldHostRetirement}
 	source := config.RuntimeSource{Path: req.ConfigPath, SHA256: req.ConfigSHA256}
 	created, err := config.SaveRuntimeSource(req.ProjectDir, source)
 	failBeforeRuntime := func(cause error) hostResponse {
@@ -180,7 +184,7 @@ func (h *noodleHost) attachContinuation(ctx context.Context, req hostRequest, co
 	}
 	keepLock = true
 	if c.openShell {
-		_, err = h.openShell.Acquire(ctx, id)
+		_, err = h.openShell.AcquireForDispatch(ctx, id)
 		if err != nil {
 			if response, settled := h.finishOpenShellDeferral(c, err); settled {
 				return response

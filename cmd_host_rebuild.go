@@ -205,7 +205,7 @@ func newHostRebuildCmd() *cobra.Command {
 			return err
 		}
 		owner, ok := p.Owners[binding.RequestID]
-		req := hostRequest{Operation: "round_rebuild", ProjectDir: binding.ProjectDir, ConfigPath: binding.ConfigPath, ConfigSHA256: binding.ConfigSHA256, Mode: binding.Mode, RequestID: binding.RequestID, CleanupCompleted: binding.CleanupCompleted, Environment: os.Environ(), AdmissionSHA: binding.BinarySHA256}
+		req := hostRequest{Operation: "round_rebuild", ProjectDir: binding.ProjectDir, ConfigPath: binding.ConfigPath, ConfigSHA256: binding.ConfigSHA256, Mode: binding.Mode, RequestID: binding.RequestID, CleanupCompleted: binding.CleanupCompleted, HoldHostRetirement: binding.HoldHostRetirement, Environment: os.Environ(), AdmissionSHA: binding.BinarySHA256}
 		if !ok || owner.Original.BinarySHA256 != binding.BinarySHA256 || owner.EnvironmentSHA != binding.EnvironmentSHA256 || !hostReceiptMatches(req, owner.Original) {
 			return errors.New("original task request binding changed")
 		}
@@ -526,7 +526,7 @@ func (h *noodleHost) rebuildReleasedRounds(ctx context.Context, p hostPool) {
 			continue
 		}
 		r := owner.Original
-		req := hostRequest{Operation: "round_rebuild", RequestID: id, ProjectDir: r.ProjectDir, ConfigPath: r.ConfigPath, ConfigSHA256: r.ConfigSHA256, Mode: r.Mode, CleanupCompleted: r.CleanupCompleted, AdmissionSHA: r.BinarySHA256, RoundSource: owner.Current.HostInstanceID, Environment: os.Environ()}
+		req := hostRequest{Operation: "round_rebuild", RequestID: id, ProjectDir: r.ProjectDir, ConfigPath: r.ConfigPath, ConfigSHA256: r.ConfigSHA256, Mode: r.Mode, CleanupCompleted: r.CleanupCompleted, HoldHostRetirement: r.HoldHostRetirement, AdmissionSHA: r.BinarySHA256, RoundSource: owner.Current.HostInstanceID, Environment: os.Environ()}
 		reply := h.rebuildRollingContext(ctx, req)
 		if reply.Status == "ok" {
 			continue

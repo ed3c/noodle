@@ -14,14 +14,15 @@ func validateMaintenanceHostHandoff(c ProgressMaintenanceCompletion, h ProgressM
 		return fmt.Errorf("maintenance Host handover generation differs")
 	}
 	var request struct {
-		RequestID        string `json:"request_id"`
-		ProjectDir       string `json:"project_dir"`
-		BinarySHA256     string `json:"binary_sha256"`
-		ConfigSHA256     string `json:"config_sha256"`
-		ConfigPath       string `json:"config_path"`
-		HostDir          string `json:"host_dir"`
-		Mode             string `json:"mode"`
-		CleanupCompleted bool   `json:"cleanup_completed"`
+		RequestID          string `json:"request_id"`
+		ProjectDir         string `json:"project_dir"`
+		BinarySHA256       string `json:"binary_sha256"`
+		ConfigSHA256       string `json:"config_sha256"`
+		ConfigPath         string `json:"config_path"`
+		HostDir            string `json:"host_dir"`
+		Mode               string `json:"mode"`
+		CleanupCompleted   bool   `json:"cleanup_completed"`
+		HoldHostRetirement bool   `json:"hold_host_retirement"`
 	}
 	if err := maintenanceVerify(p.Request, &request); err != nil {
 		return err
@@ -49,7 +50,9 @@ func validateMaintenanceHostHandoff(c ProgressMaintenanceCompletion, h ProgressM
 		hostDir, _ := row["host_dir"].(string)
 		mode, _ := row["mode"].(string)
 		cleanup, _ := row["cleanup_completed"].(bool)
-		if configPath != request.ConfigPath || hostDir != request.HostDir || mode != request.Mode || cleanup != request.CleanupCompleted {
+		hold, _ := row["hold_host_retirement"].(bool)
+		if configPath != request.ConfigPath || hostDir != request.HostDir || mode != request.Mode ||
+			cleanup != request.CleanupCompleted || hold != request.HoldHostRetirement {
 			return fmt.Errorf("maintenance original Host configuration binding differs")
 		}
 		if row["host_instance_id"] != p.HostInstance || row["host_pid"] != float64(p.HostPID) || row["context_id"] != p.ContextID || row["project_dir"] != request.ProjectDir || row["binary_sha256"] != request.BinarySHA256 || row["config_sha256"] != request.ConfigSHA256 || (row["context_state"] != "failed" && row["context_state"] != "active") {

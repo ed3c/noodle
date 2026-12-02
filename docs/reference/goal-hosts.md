@@ -50,6 +50,36 @@ worker 使用前，原 Gateway owner 只取得該 route 所需 provider 的 runt
 原 Gateway owner 按實際 expiry 持續更新 provider。placeholder 保留原 VM 與 worker 身分；更新成功仍須原 mutation／installation readback，不能從 redacted provider 資料推定 ACK。
 登入服務故障時，原 owner 保留錯誤與續供義務。需要新憑證的工作不能冒充可用；已有有效憑證的 worker 不因登入服務故障被停止。授權失效沿原登入 owner 處理。
 
+任務 gateway 初次啟動已取得原 resident，若只缺暫時的原生 readiness，
+Noodle 在同一 resident 上做有界讀回。只有原生版本、compute driver 與
+custody 均通過，才繼續原 admission。原程序已退出、身分衝突或啟動效果
+未知時，需要原 Owner 判定下一個合法動作。
+
+已進入 `credential_waiting` 的原 attempt 在 Source 恢復後使用同一
+mTLS 連線設定重新讀回原 workspace 與 provider。當期讀回可提供
+`source_unavailable` 或 `reauthorize`。後者來自原 provider 的 refresh
+狀態及必要 credential，並且原 getter 沒有未決效果。本機 Codex 登入和
+OpenShell gateway 登入各自有自己的 Owner。只有 Source 重新提供該 route
+所需的憑證，原 attempt 才進入 Worker 建立。
+
+對 macOS 上已交由使用者 LaunchAgent 管理的 Source，先按原 Goal Host
+profile 登記一次。之後由 Noodle 在原派發的憑證等待中自動處理。
+
+```sh
+noodle host maintenance source-reconnect --register-launch-agent /absolute/original/source.plist
+noodle host maintenance source-reconnect --registered-source
+```
+
+登記只綁定原 profile 的 Source 與既有 LaunchAgent。第二個指令唯讀，可加
+`--apply` 從 CLI 執行同一個恢復流程。Noodle 偵測到原 loopback 連線拒絕時，
+只喚起符合登記且已載入的服務。正常運行的服務不會重啟。服務啟動後，原
+attempt 仍須實際讀到原 provider 提供的憑證才能建立 Worker。需要重新授權時，
+由原登入 owner 處理。
+
+`source-reconnect --plan ... --expected-source-instance ...` 仍以原 Source 計畫與
+實例唯讀檢查 Noodle 管理的登入服務，可核對同一維護批次的原始設定歸檔。
+這類 Source 的冷啟動仍沿原常駐資源 admission 與啟動續行。
+
 每次 Target mutation 前，原 custody 以 schema v5 保存來源綁定、原 request ID 與加密 payload。未知的 Target 回覆保留同一筆請求；超過原服務的 24 小時去重界線後，不換新 ID 重播。
 每次 Source getter 前，原 custody 保存本次選鍵與實際 refresh owner 的非秘密證據。回覆遺失時，只核對該次實際 owner；不從 profile 全部 aliases 猜出不存在的 owner。舊 pending 缺少這份證據時保留 unknown，不補造。
 一般 receipt 與 log 不保存 token。解密依賴該任務 gateway 原 mTLS private key；該 key 與 custody 必須一起保留，不能用另一個 Host 的 key 接管。

@@ -15,7 +15,7 @@ import (
 
 // The base owns business provenance. This epoch owns only the current physical
 // service retirement; it never replaces the original held task identities.
-func sourceServiceBusinessPlan(p hostMaintenancePlan) (hostMaintenancePlan, error) {
+func sourceServiceBusinessPlan(p hostMaintenancePlan, readers ...sourceEvidenceVerifier) (hostMaintenancePlan, error) {
 	if p.SourcePolicy == nil || p.SourcePolicy.Operation != "operator-service-upgrade" {
 		return p, nil
 	}
@@ -27,7 +27,7 @@ func sourceServiceBusinessPlan(p hostMaintenancePlan) (hostMaintenancePlan, erro
 	if err != nil || ref != *p.SourcePolicy.Base || base.Plan.SourcePolicy == nil || base.Plan.SourcePolicy.Operation != "operator-service-restore" || base.Plan.SourcePolicy.Base != nil || base.Plan.Root != p.Root {
 		return p, errors.New("Source upgrade base differs from original restore")
 	}
-	if err = verifySourceServiceRetirement(base); err != nil {
+	if err = verifySourceServiceRetirement(base, readers...); err != nil {
 		return p, err
 	}
 	return base.Plan, nil
@@ -51,8 +51,8 @@ func verifySourceServiceMaintenanceTarget(ctx context.Context, p hostMaintenance
 	return nil
 }
 
-func validateSourceServiceUpgradePlan(p hostMaintenancePlan, op hostOperatorPlan) error {
-	base, err := sourceServiceBusinessPlan(p)
+func validateSourceServiceUpgradePlan(p hostMaintenancePlan, op hostOperatorPlan, readers ...sourceEvidenceVerifier) error {
+	base, err := sourceServiceBusinessPlan(p, readers...)
 	if err != nil {
 		return err
 	}
@@ -63,7 +63,7 @@ func validateSourceServiceUpgradePlan(p hostMaintenancePlan, op hostOperatorPlan
 	if len(p.Contexts) != 0 || len(op.Contexts) != 0 || p.Source.Contexts != 0 || p.Source.Instance == base.Source.Instance || p.Policy != admission.WorkerAdmissionPolicy || !filepath.IsAbs(p.Target) || len(p.TargetSHA) != 64 || op.OperatorPolicy == nil || *op.OperatorPolicy != *original.OperatorPolicy || op.Custody != original.Custody || op.Request != original.Request || op.Config != original.Config || op.History != original.History || op.Profile != original.OperatorPolicy.After || op.ProfileSource != op.Profile.Path || op.Binding != original.OperatorPolicy.AfterBinding || op.Quota == nil || op.Quota.Schema != 3 || op.Quota.ResidentReturn == nil || op.Quota.Ledger.Path != filepath.Join(p.Root, "quota", "quota.json") || op.Quota.ResidentReturn.Owner != p.Source.Instance || op.NativeScope.Gateway.Binary != original.NativeScope.Gateway.Binary || op.NativeScope.Driver.Binary != original.NativeScope.Driver.Binary || op.NativeScope.GatewayConfig != original.NativeScope.GatewayConfig || op.NativeScope.StateDirectory != original.NativeScope.StateDirectory || op.NativeScope.Socket != original.NativeScope.Socket {
 		return errors.New("Source upgrade differs from current service or original held provenance")
 	}
-	return verifySourcePolicyHoldFiles(op)
+	return verifySourcePolicyEvidence(p, op, readers...)
 }
 
 func observeSourceServiceUpgrade(ctx context.Context, root string) (hostOperatorPlan, loopruntime.SessionReadbackFileRef, error) {

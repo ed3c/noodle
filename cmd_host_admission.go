@@ -60,7 +60,7 @@ func admissionBinding(req hostRequest) (hostRequestBinding, hostAdmissionFileRef
 	if binding.Schema != 1 || !validPoolID(binding.RequestID) || binding.HostDir == "" ||
 		binding.ProjectDir != req.ProjectDir || binding.RequestID != req.RequestID ||
 		binding.ConfigPath != req.ConfigPath || binding.ConfigSHA256 != req.ConfigSHA256 ||
-		binding.Mode != req.Mode || binding.CleanupCompleted != req.CleanupCompleted ||
+		binding.Mode != req.Mode || binding.CleanupCompleted != req.CleanupCompleted || binding.HoldHostRetirement != req.HoldHostRetirement ||
 		(binding.Operation != "attach" && binding.Operation != "once") {
 		return binding, reference, errors.New("original admission request binding differs")
 	}
@@ -91,7 +91,7 @@ func (h *noodleHost) recordAdmissionRefusal(req hostRequest, response hostRespon
 				HostInstanceID: h.instanceID, ProjectDir: binding.ProjectDir, ContextState: "not-admitted",
 				Mode: binding.Mode, ConfigPath: binding.ConfigPath, ConfigSHA256: binding.ConfigSHA256,
 				BinaryPath: req.AdmissionPath, BinarySHA256: binding.BinarySHA256, RequestID: binding.RequestID,
-				HostDir: binding.HostDir, CleanupCompleted: binding.CleanupCompleted}
+				HostDir: binding.HostDir, CleanupCompleted: binding.CleanupCompleted, HoldHostRetirement: binding.HoldHostRetirement}
 			current := original
 			current.BinaryPath, current.BinarySHA256 = h.binaryPath, h.binarySHA
 			pool.Owners[binding.RequestID] = hostTaskOwner{Original: original, Current: current,
@@ -487,7 +487,7 @@ func (h *noodleHost) admissionTransfer(ctx context.Context, req hostRequest) any
 			Successor: hostRequestBinding{PriorRequest: &prior, Schema: 1, RequestID: id, Operation: binding.Operation,
 				ProjectDir: binding.ProjectDir, ConfigPath: targetConfig.Config.Path, ConfigSHA256: targetConfig.Config.SHA256,
 				Mode: binding.Mode, BinarySHA256: binaryRef.SHA256, Status: "busy", HostDir: target,
-				RequiredHostInstanceID: targetHost.Instance, CleanupCompleted: binding.CleanupCompleted}}
+				RequiredHostInstanceID: targetHost.Instance, CleanupCompleted: binding.CleanupCompleted, HoldHostRetirement: binding.HoldHostRetirement}}
 	} else if transfer.TargetRoot != target || transfer.TargetInstance != targetHost.Instance || transfer.Config != targetConfig.Config || transfer.Noodle != binaryRef ||
 		!reflect.DeepEqual(transfer.Profile, targetConfig.Profile) || transfer.ProfileSourceSHA256 != targetConfig.ProfileSourceSHA256 {
 		return admissionInputRequired(errors.New("original transfer target or config selection changed"))
@@ -618,7 +618,7 @@ func newHostAdmissionCmd(app *App, transfer bool) *cobra.Command {
 			}
 			req := hostRequest{Operation: operation, RequestFile: requestFile, ReadbackRequest: reference, RequestID: binding.RequestID,
 				ProjectDir: binding.ProjectDir, ConfigPath: binding.ConfigPath, ConfigSHA256: binding.ConfigSHA256,
-				Mode: binding.Mode, BinarySHA256: binding.BinarySHA256, CleanupCompleted: binding.CleanupCompleted,
+				Mode: binding.Mode, BinarySHA256: binding.BinarySHA256, CleanupCompleted: binding.CleanupCompleted, HoldHostRetirement: binding.HoldHostRetirement,
 				AdmissionTargetRoot: targetRoot, AdmissionConfigPath: configPath}
 			raw, err := nativeHostRPC(cmd.Context(), binding.HostDir, req)
 			if err != nil {
@@ -656,7 +656,7 @@ func newHostAdmissionTransferReadbackCmd() *cobra.Command {
 			}
 			req := hostRequest{RequestFile: requestFile, RequestID: original.RequestID, ProjectDir: original.ProjectDir,
 				ConfigPath: original.ConfigPath, ConfigSHA256: original.ConfigSHA256, Mode: original.Mode,
-				CleanupCompleted: original.CleanupCompleted}
+				CleanupCompleted: original.CleanupCompleted, HoldHostRetirement: original.HoldHostRetirement}
 			binding, owner, err := unacceptedAdmissionEvidence(req)
 			if err != nil {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(admissionInputRequired(err))

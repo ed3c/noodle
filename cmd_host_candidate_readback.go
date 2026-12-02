@@ -36,7 +36,7 @@ func newHostCandidateReadbackCmd() *cobra.Command {
 			return err
 		}
 		owner, ok := p.Owners[binding.RequestID]
-		req := hostRequest{ProjectDir: binding.ProjectDir, ConfigPath: binding.ConfigPath, ConfigSHA256: binding.ConfigSHA256, Mode: binding.Mode, RequestID: binding.RequestID, CleanupCompleted: binding.CleanupCompleted}
+		req := hostRequest{ProjectDir: binding.ProjectDir, ConfigPath: binding.ConfigPath, ConfigSHA256: binding.ConfigSHA256, Mode: binding.Mode, RequestID: binding.RequestID, CleanupCompleted: binding.CleanupCompleted, HoldHostRetirement: binding.HoldHostRetirement}
 		if !ok || !hostReceiptMatches(req, owner.Original) || binding.BinarySHA256 != owner.Original.BinarySHA256 || binding.EnvironmentSHA256 != owner.EnvironmentSHA {
 			return fmt.Errorf("original task request binding changed")
 		}

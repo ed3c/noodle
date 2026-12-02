@@ -18,6 +18,9 @@ func (h *noodleHost) startCompletedGoalRetirement() error {
 	if pool.Active != h.instanceID || generation.Preparation == nil {
 		return nil
 	}
+	if err := checkSettledRetirementScope(pool.Owners, nil, "", true); err != nil {
+		return err
+	}
 	if h.budget == nil || generation.Binary != h.binaryPath || generation.SHA != h.binarySHA {
 		return errors.New("original Goal Host runtime differs")
 	}

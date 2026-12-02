@@ -434,6 +434,18 @@ func (l *Loop) Run(ctx context.Context) error {
 	for {
 		select {
 		case request := <-l.releaseRequests:
+			if request.codeOnly != nil {
+				err := request.ctx.Err()
+				if err == nil {
+					err = l.retireCodeOnly(request.ctx, *request.codeOnly)
+				}
+				request.reply <- err
+				if err == nil {
+					l.terminalCause = TerminalCodeOnlyRetired
+					return nil
+				}
+				continue
+			}
 			if request.archiveShutdown != nil {
 				if err := request.ctx.Err(); err != nil {
 					request.reply <- err

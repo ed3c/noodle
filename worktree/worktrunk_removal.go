@@ -60,7 +60,7 @@ func PreflightLegacyWorktrunkRemoval(ctx context.Context, tool archive.FileRef, 
 
 // RemoveWithWorktrunk sends one preflighted native removal without branch deletion.
 func RemoveWithWorktrunk(ctx context.Context, tool, repository, checkout string, environ []string) error {
-	cmd := worktrunkRemovalCommand(ctx, tool, repository, environ, "remove", "--foreground", "--no-delete-branch", "--", checkout)
+	cmd := worktrunkRemovalCommand(ctx, tool, repository, environ, "remove", "--foreground", "--no-delete-branch", "--no-hooks", "--", checkout)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("original Worktrunk removal unresolved: %w: %s", err, strings.TrimSpace(string(output)))
 	}

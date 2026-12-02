@@ -192,3 +192,55 @@ func TestHostConcurrentFirstClientsKeepKnownUnsentRequestsRetryable(t *testing.T
 		}
 	}
 }
+
+func TestHostRequestBindsRetirementHoldAcrossReadback(t *testing.T) {
+	req := hostTestRequest(t, t.TempDir())
+	req.RequestFile = filepath.Join(t.TempDir(), "request.json")
+	req.RequiredHostInstanceID = "original-instance"
+	req.CleanupCompleted, req.HoldHostRetirement = true, true
+	binding, unlock, err := bindHostRequest(&req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if !binding.HoldHostRetirement || !binding.CleanupCompleted {
+		t.Fatalf("original cleanup/retirement policy not bound: %+v", binding)
+	}
+	lookup := hostRequest{Operation: "cleanup", RequestFile: req.RequestFile, ProjectDir: req.ProjectDir,
+		BinarySHA256: req.BinarySHA256}
+	_, unlock, err = bindHostRequest(&lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if !lookup.HoldHostRetirement || !lookup.CleanupCompleted || lookup.RequestID != binding.RequestID {
+		t.Fatalf("cleanup did not read back the original policy: %+v", lookup)
+	}
+	receipt := hostReceipt{RequestID: lookup.RequestID, ProjectDir: lookup.ProjectDir,
+		ConfigPath: lookup.ConfigPath, ConfigSHA256: lookup.ConfigSHA256, Mode: lookup.Mode,
+		CleanupCompleted: true, HoldHostRetirement: true}
+	if !hostReceiptMatches(lookup, receipt) {
+		t.Fatal("original hold did not identify the same receipt")
+	}
+	receipt.HoldHostRetirement = false
+	if hostReceiptMatches(lookup, receipt) {
+		t.Fatal("a receipt that dropped the hold matched the original request")
+	}
+	retry := req
+	retry.HoldHostRetirement = false
+	if _, unlock, err = bindHostRequest(&retry); err == nil {
+		unlock()
+		t.Fatal("same request was allowed to drop the original retirement hold")
+	}
+}
+
+func TestHostRejectsRetirementHoldWithoutOriginalBoundAdmission(t *testing.T) {
+	h := &noodleHost{instanceID: "original-instance", binarySHA: "test-binary"}
+	req := hostTestRequest(t, t.TempDir())
+	req.RequiredHostInstanceID = h.instanceID
+	req.CleanupCompleted, req.HoldHostRetirement = true, true
+	got := h.handle(context.Background(), req)
+	if got.Status != "refused" || !strings.Contains(got.Error, "original bound manual cleanup admission") {
+		t.Fatalf("unbound retirement hold was accepted: %+v", got)
+	}
+}

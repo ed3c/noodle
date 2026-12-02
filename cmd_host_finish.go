@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/poteto/noodle/loop"
 )
@@ -58,14 +59,23 @@ func (h *noodleHost) applyHostFinish(c *hostContext, runErr, releaseErr error) {
 		if h.budget != nil {
 			h.budget.Unregister(c.receipt.ContextID)
 		}
-		if c.openShell && c.receiptSaved && c.receipt.CleanupCompleted &&
-			(c.receipt.TerminalCause == loop.TerminalAutoCompleted || c.receipt.TerminalCause == loop.TerminalExplicitCleanup) &&
-			len(h.contexts) == 0 && h.rolling != nil && h.sourceService == nil {
+		if h.shouldRetireCompletedGoal(c) {
 			if err := h.startCompletedGoalRetirement(); err != nil {
 				fmt.Fprintln(os.Stderr, "automatic Goal retirement needs original readback:", err)
 			}
 		}
 	}
+}
+
+// A later ordinary context in the same Goal must not retire a previously
+// settled context whose original owner still controls retirement.
+func (h *noodleHost) shouldRetireCompletedGoal(c *hostContext) bool {
+	return c.openShell && c.receiptSaved && c.receipt.CleanupCompleted &&
+		(c.receipt.TerminalCause == loop.TerminalAutoCompleted || c.receipt.TerminalCause == loop.TerminalExplicitCleanup) &&
+		len(h.contexts) == 0 && h.rolling != nil && h.sourceService == nil &&
+		!slices.ContainsFunc(h.receipts, func(receipt hostReceipt) bool {
+			return receipt.HoldHostRetirement
+		})
 }
 
 // Persist the existing outcome; resource recovery never turns it into success.

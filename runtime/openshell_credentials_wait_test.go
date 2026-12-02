@@ -198,6 +198,12 @@ func TestOpenShellCredentialSessionWaitsThenCreatesOrCancels(t *testing.T) {
 				if len(records) != 0 || h.Outcome().Status != StatusCancelled {
 					t.Fatal("cancelled credential wait created or replayed VM")
 				}
+				s.mu.Lock()
+				current := s.receipt.CredentialWaitReason
+				s.mu.Unlock()
+				if current != "" {
+					t.Fatal("cancelled session still requests credential recovery")
+				}
 			} else {
 				if len(records) != 1 || records[0].Task.SessionID != originalSession || records[0].Stopped == nil {
 					t.Fatal("recovery did not use the original session and one original stopped VM")

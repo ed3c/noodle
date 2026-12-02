@@ -129,7 +129,8 @@ func adoptRejectedReviewSuccessor(ctx context.Context, p rejectedReviewReleasePl
 	original := p.OwnerBefore.Original
 	request := hostRequest{Operation: "round_rebuild", ProjectDir: original.ProjectDir, RequestID: original.RequestID,
 		ConfigPath: original.ConfigPath, ConfigSHA256: original.ConfigSHA256, Mode: original.Mode, CleanupCompleted: original.CleanupCompleted,
-		BinarySHA256: successor.SHA, AdmissionSHA: original.BinarySHA256, RejectedReviewAdoption: &ref, Environment: environment}
+		HoldHostRetirement: original.HoldHostRetirement,
+		BinarySHA256:       successor.SHA, AdmissionSHA: original.BinarySHA256, RejectedReviewAdoption: &ref, Environment: environment}
 	result.Effects = append(result.Effects, "original_paused_successor_admission_offered")
 	reply, err := nativeHostRPC(ctx, successor.Directory, request)
 	if err != nil {

@@ -298,7 +298,7 @@ func planHostMaintenanceContextInputs(root string, receipt hostReceipt, paths []
 		if b.RequestID != receipt.RequestID {
 			continue
 		}
-		req := hostRequest{ProjectDir: b.ProjectDir, ConfigPath: b.ConfigPath, ConfigSHA256: b.ConfigSHA256, Mode: b.Mode, RequestID: b.RequestID, CleanupCompleted: b.CleanupCompleted}
+		req := hostRequest{ProjectDir: b.ProjectDir, ConfigPath: b.ConfigPath, ConfigSHA256: b.ConfigSHA256, Mode: b.Mode, RequestID: b.RequestID, CleanupCompleted: b.CleanupCompleted, HoldHostRetirement: b.HoldHostRetirement}
 		if b.Schema != 1 || b.Status != "accepted" || b.Operation != "attach" || b.HostDir != root || b.BinarySHA256 != receipt.BinarySHA256 || b.EnvironmentSHA256 == "" || !hostReceiptMatches(req, receipt) {
 			p.Blockers = append(p.Blockers, "original accepted request conflicts with native context")
 			continue

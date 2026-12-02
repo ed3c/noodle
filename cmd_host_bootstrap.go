@@ -229,7 +229,7 @@ func bindLegacyBootstrapTasks(ctx context.Context, root string, b *hostBootstrap
 	}
 	for _, receipt := range active {
 		row, ok := byID[receipt.RequestID]
-		req := hostRequest{ProjectDir: row.Binding.ProjectDir, ConfigPath: row.Binding.ConfigPath, ConfigSHA256: row.Binding.ConfigSHA256, Mode: row.Binding.Mode, RequestID: row.Binding.RequestID, CleanupCompleted: row.Binding.CleanupCompleted}
+		req := hostRequest{ProjectDir: row.Binding.ProjectDir, ConfigPath: row.Binding.ConfigPath, ConfigSHA256: row.Binding.ConfigSHA256, Mode: row.Binding.Mode, RequestID: row.Binding.RequestID, CleanupCompleted: row.Binding.CleanupCompleted, HoldHostRetirement: row.Binding.HoldHostRetirement}
 		if !ok || row.Binding.Schema != 1 || row.Binding.Status != "accepted" || row.Binding.Operation != "attach" || row.Binding.HostDir != root || row.Binding.BinarySHA256 != receipt.BinarySHA256 || row.Binding.EnvironmentSHA256 == "" || !hostReceiptMatches(req, receipt) {
 			return fmt.Errorf("original accepted request is unavailable for %s", receipt.RequestID)
 		}
@@ -242,7 +242,7 @@ func bindLegacyBootstrapTasks(ctx context.Context, root string, b *hostBootstrap
 
 func bootstrapTaskRequest(t hostBootstrapTask) hostRequest {
 	r := t.Original
-	return hostRequest{ProjectDir: r.ProjectDir, ContextID: r.ContextID, InstanceID: r.HostInstanceID, ConfigPath: r.ConfigPath, ConfigSHA256: r.ConfigSHA256, Mode: r.Mode, RequestID: r.RequestID, CleanupCompleted: r.CleanupCompleted, BinarySHA256: r.BinarySHA256, AdmissionSHA: r.BinarySHA256}
+	return hostRequest{ProjectDir: r.ProjectDir, ContextID: r.ContextID, InstanceID: r.HostInstanceID, ConfigPath: r.ConfigPath, ConfigSHA256: r.ConfigSHA256, Mode: r.Mode, RequestID: r.RequestID, CleanupCompleted: r.CleanupCompleted, HoldHostRetirement: r.HoldHostRetirement, BinarySHA256: r.BinarySHA256, AdmissionSHA: r.BinarySHA256}
 }
 
 func bootstrapCheckpoint(ctx context.Context, root string, b *hostBootstrap) (bool, error) {

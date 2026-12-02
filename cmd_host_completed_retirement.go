@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/poteto/noodle/internal/filex"
 	"github.com/poteto/noodle/internal/lockfile"
 	loopruntime "github.com/poteto/noodle/runtime"
+	"github.com/poteto/noodle/worktree/archive"
 	"github.com/spf13/cobra"
 )
 
@@ -80,13 +82,33 @@ func matchesRetirementGoalSelection(original []byte, selectionPath string, selec
 }
 
 func newHostCompletedRetirementCmd() *cobra.Command {
-	var goal, expected string
+	var goal, expected, expectedCommit, request, expectedAttempt, expectedSession string
+	var worktrunkPath, worktrunkSHA string
 	var apply, machine, codeOnly bool
 	cmd := &cobra.Command{
 		Use: "retire-completed", Short: "Retire one settled original Goal Host and reclaim its runtime storage", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			var tool *archive.FileRef
+			if cmd.Flags().Changed("worktrunk") || cmd.Flags().Changed("worktrunk-sha256") {
+				if _, err := hex.DecodeString(worktrunkSHA); !codeOnly || machine || !filepath.IsAbs(worktrunkPath) ||
+					len(worktrunkSHA) != 64 || err != nil || worktrunkSHA != strings.ToLower(worktrunkSHA) {
+					return errors.New("code-only Worktrunk requires an absolute executable and exact SHA-256")
+				}
+				tool = &archive.FileRef{Path: worktrunkPath, SHA256: worktrunkSHA}
+			}
+			if cmd.Flags().Changed("request-file") && (!codeOnly || machine || !filepath.IsAbs(request)) {
+				return errors.New("original code-only request requires an absolute native --request-file")
+			}
+			if (cmd.Flags().Changed("expected-attempt") || cmd.Flags().Changed("expected-session") || apply && request != "") &&
+				(request == "" || !validCodeOnlyName(expectedAttempt) || !validCodeOnlyName(expectedSession)) {
+				return errors.New("selected code-only apply requires the exact original attempt and session")
+			}
 			if machine && (goal != "" || expected != "" || apply || codeOnly) {
 				return errors.New("machine readback cannot select a Goal, Host instance or apply retirement")
+			}
+			if cmd.Flags().Changed("expected-settled-commit") &&
+				(machine || codeOnly || !codeOnlyCommit.MatchString(expectedCommit)) {
+				return errors.New("completed Host retirement requires an exact original settled commit")
 			}
 			if !machine && goal == "" {
 				return errors.New("original --goal-file required for single Host retirement")
@@ -116,12 +138,18 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 			}
 			var result map[string]any
 			if codeOnly {
-				result, err = retireCodeOnlyHost(cmd.Context(), root, goal, expected, exe, apply)
+				if request != "" {
+					result, err = retireSelectedCodeOnlyHost(cmd.Context(), root, goal, expected, exe, request, expectedAttempt, expectedSession, tool, apply)
+				} else {
+					result, err = retireCodeOnlyHost(cmd.Context(), root, goal, expected, exe, tool, apply)
+				}
 				if err != nil {
 					result["error"] = err.Error()
 				}
 			} else {
-				result, err = retireCompletedGoalHost(cmd.Context(), root, goal, expected, exe, apply, nativeEmptyHostRetirement())
+				native := nativeEmptyHostRetirement()
+				native.expectedSettledCommit = expectedCommit
+				result, err = retireCompletedGoalHost(cmd.Context(), root, goal, expected, exe, apply, native)
 			}
 			if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(result); encodeErr != nil {
 				return encodeErr
@@ -131,8 +159,14 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&goal, "goal-file", "", "Original immutable Goal source")
 	cmd.Flags().StringVar(&expected, "expected-host-instance", "", "Original Host instance returned by readback")
+	cmd.Flags().StringVar(&expectedCommit, "expected-settled-commit", "", "Require a single original settlement with this commit")
 	cmd.Flags().BoolVar(&apply, "apply", false, "Reclaim only after original worker and resident settlement is proven")
-	cmd.Flags().BoolVar(&codeOnly, "code-only", false, "Retire an offline, never-created Worker once its original branch is retained and checkout removed")
+	cmd.Flags().BoolVar(&codeOnly, "code-only", false, "Retire the exact original local Host while preserving its branch")
+	cmd.Flags().StringVar(&request, "request-file", "", "Exact original native local task selection for code-only retirement")
+	cmd.Flags().StringVar(&expectedAttempt, "expected-attempt", "", "Exact original code-only attempt from readback")
+	cmd.Flags().StringVar(&expectedSession, "expected-session", "", "Exact original code-only session from readback")
+	cmd.Flags().StringVar(&worktrunkPath, "worktrunk", "", "Exact Worktrunk executable for an original, clean code-only checkout")
+	cmd.Flags().StringVar(&worktrunkSHA, "worktrunk-sha256", "", "Expected SHA-256 of the code-only Worktrunk executable")
 	cmd.Flags().BoolVar(&machine, "machine", false, "Read visible Noodle memory and original owner retirement eligibility without applying effects")
 	return cmd
 }
@@ -148,6 +182,9 @@ func retireCompletedGoalHost(ctx context.Context, root, goalFile, expected, exec
 	}
 	if apply && expected == "" || expected != "" && !validPoolID(expected) {
 		return fail(errors.New("original Host instance is missing or invalid"))
+	}
+	if native.expectedSettledCommit != "" && !codeOnlyCommit.MatchString(native.expectedSettledCommit) {
+		return fail(errors.New("original settled commit is invalid"))
 	}
 	native.settled, native.expectedInstance = true, expected
 	actor, err := retireEmptyGoalHost(ctx, root, goalFile, false, native)
@@ -175,6 +212,9 @@ func retireCompletedGoalHost(ctx context.Context, root, goalFile, expected, exec
 	}
 	result["process_inventory"] = map[string]any{"scope": "visible_noodle_processes", "processes": noodleProcesses}
 	next := []string{executable, "host", "retire-completed", "--goal-file", goal.Path, "--expected-host-instance", instance}
+	if native.expectedSettledCommit != "" {
+		next = append(next, "--expected-settled-commit", native.expectedSettledCommit)
+	}
 	result["next"] = map[string]any{"owner": "noodle.swap-manager", "operation": "completed_host_retirement", "argv": append(slices.Clone(next), "--apply")}
 	native.expectedInstance = instance
 
@@ -235,6 +275,9 @@ func retireCompletedGoalHost(ctx context.Context, root, goalFile, expected, exec
 		return fail(err)
 	}
 	if err = loopruntime.VerifyRetiredGoalVMStorage(hostRoot, selected.Profile, selected.Template); err != nil {
+		return fail(err)
+	}
+	if err = checkSettledRetirementScope(pool.Owners, commits, native.expectedSettledCommit, apply); err != nil {
 		return fail(err)
 	}
 	result["lease_returned"], result["process_group_absent"], result["commits"] = true, true, commits

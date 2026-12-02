@@ -41,15 +41,16 @@ type emptyHostRetirementJournal struct {
 }
 
 type emptyHostRetirementNative struct {
-	pinnedCLI        bool
-	settled          bool
-	expectedInstance string
-	rpc              func(context.Context, string, hostRequest) (json.RawMessage, error)
-	observe          func(int) (procx.NativeIdentity, error)
-	budget           func(string) (*admission.Budget, error)
-	controlBudget    func(string) (*admission.Budget, error)
-	absent           func(procx.ProcessRecord) (bool, error)
-	verify           func(map[string]loopruntime.SessionReadbackFileRef) error
+	pinnedCLI             bool
+	settled               bool
+	expectedInstance      string
+	expectedSettledCommit string
+	rpc                   func(context.Context, string, hostRequest) (json.RawMessage, error)
+	observe               func(int) (procx.NativeIdentity, error)
+	budget                func(string) (*admission.Budget, error)
+	controlBudget         func(string) (*admission.Budget, error)
+	absent                func(procx.ProcessRecord) (bool, error)
+	verify                func(map[string]loopruntime.SessionReadbackFileRef) error
 }
 
 func nativeEmptyHostRetirement() emptyHostRetirementNative {
@@ -458,6 +459,9 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 			if e != nil {
 				return fail(e)
 			}
+			if e = checkSettledRetirementScope(pool.Owners, commits, native.expectedSettledCommit, false); e != nil {
+				return fail(e)
+			}
 			result["commits"] = commits
 		}
 		result["status"] = "empty_actor_observed"
@@ -543,6 +547,9 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 		var commits []string
 		contexts, commits, err = readSettledRetirement(ctx, root, generation, pool.Owners, budget)
 		if err != nil {
+			return fail(err)
+		}
+		if err = checkSettledRetirementScope(pool.Owners, commits, native.expectedSettledCommit, true); err != nil {
 			return fail(err)
 		}
 		ownersSHA, err = managedOwnersSHA(pool.Owners, "")

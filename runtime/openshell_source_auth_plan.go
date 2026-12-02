@@ -42,6 +42,7 @@ type SourceAuthPlan struct {
 	FrozenProfileSHA256  string                            `json:"frozen_profile_sha256"`
 	TemplatePolicySHA256 string                            `json:"template_policy_sha256"`
 	CustodyVersion       int                               `json:"custody_version"`
+	CredentialWaitReason credentialWaitReason              `json:"credential_wait_reason,omitempty"`
 	CurrentAccess        SourceAuthAccess                  `json:"current_access"`
 	ProposedAccess       SourceAuthAccess                  `json:"proposed_access"`
 	PreservedPending     []SourceAuthPending               `json:"preserved_pending"`
@@ -198,6 +199,10 @@ func InspectSourceAuthPlan(profilePath, templatePath, dispatchPath, contextID, c
 		result.PreservedPending = append(result.PreservedPending, SourceAuthPending{row.Provider, row.SourceBinding, row.SourceReadPending, row.Pending != nil, len(row.TargetReceipts)})
 	}
 	result.ContextID, result.OrderID, result.AttemptID, result.SessionID, result.WorktreePath = contextID, receipt.OrderID, receipt.AttemptID, receipt.SessionID, receipt.Target
+	if receipt.Phase == "credential_waiting" && (receipt.CredentialWaitReason == credentialSourceUnavailable ||
+		receipt.CredentialWaitReason == credentialReauthorize) {
+		result.CredentialWaitReason = receipt.CredentialWaitReason
+	}
 	result.FrozenProfileSHA256, result.CustodyVersion = dispatchSHA, state.Version
 	// A readable proposal is not a no-effect ACK or a supported live handoff.
 	result.Requires = []string{"original_owner_auth_handoff_capability", "original_pending_effect_readback", "current_effect_authorization"}

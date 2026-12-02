@@ -12,12 +12,12 @@ import (
 	loopruntime "github.com/poteto/noodle/runtime"
 )
 
-func verifySourceServiceRetirement(j restrictedMaintenance) error {
+func verifySourceServiceRetirement(j restrictedMaintenance, readers ...sourceEvidenceVerifier) error {
 	p, progress := j.Plan, j.SourceService
 	if p.SourcePolicy == nil || (p.SourcePolicy.Operation != "operator-service-restore" && p.SourcePolicy.Operation != "operator-service-upgrade") || j.Phase != "source-policy-retired" || progress == nil || progress.Compute == nil || progress.GatewayExit == nil || progress.Quota == nil {
 		return errors.New("original Source retirement phase is incomplete")
 	}
-	if err := validateSourcePolicyPlan(p); err != nil {
+	if err := validateSourcePolicyPlan(p, readers...); err != nil {
 		return err
 	}
 	if err := verifySourceServiceDrain(j); err != nil {
@@ -44,7 +44,7 @@ func verifySourceServiceRetirement(j restrictedMaintenance) error {
 	if err != nil || ref != *progress.Quota || progress.Quota.Path != filepath.Join(p.Root, "maintenance", p.PlanSHA, quotaName) || quota.Schema != 3 || quota.Policy != admission.WorkerAdmissionPolicy || quota.Maximum != admission.DefaultWorkerLimit || quota.Leases == nil || len(quota.Leases) != 0 {
 		return errors.New("original Source migrated empty quota differs")
 	}
-	if err = verifySourcePolicyHoldFiles(op); err != nil {
+	if err = verifySourcePolicyEvidence(p, op, readers...); err != nil {
 		return err
 	}
 	if err = verifySourceServiceBinaries(op.NativeScope); err != nil {
@@ -79,9 +79,9 @@ func verifySourceServiceDrain(j restrictedMaintenance) error {
 	return nil
 }
 
-func sourceServicePoolHeld(pool hostPool, p hostMaintenancePlan) error {
+func sourceServicePoolHeld(pool hostPool, p hostMaintenancePlan, readers ...sourceEvidenceVerifier) error {
 	if p.SourcePolicy != nil && p.SourcePolicy.Operation == "operator-service-upgrade" {
-		base, err := sourceServiceBusinessPlan(p)
+		base, err := sourceServiceBusinessPlan(p, readers...)
 		if err != nil {
 			return err
 		}
