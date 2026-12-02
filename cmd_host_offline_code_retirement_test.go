@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -231,5 +233,60 @@ func TestOfflineCodeResumeKeepsReappearedCheckoutAndRequiresExactBranch(t *testi
 	git("update-ref", "-d", "refs/heads/worker", next)
 	if err := verifyOfflineCodeBranch(t.Context(), task); err == nil {
 		t.Fatal("a branch deleted after the original removal was accepted")
+	}
+}
+
+func TestOfflineCodeResumeBindsOriginalWorkerResourceRoots(t *testing.T) {
+	dir := canonicalRetirementTemp(t)
+	host := filepath.Join(dir, "host")
+	project := filepath.Join(host, "project")
+	repo := filepath.Join(dir, "repo")
+	storage := filepath.Join(dir, "storage")
+	for _, path := range []string{project, repo, filepath.Join(storage, ".noodle")} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(storage, ".noodle"), filepath.Join(project, ".noodle")); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "git", "-C", repo, "init", "-q", "-b", "main")
+	cmd.Env = retirementGitEnvironment()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	profile := loopruntime.OpenShellProfile{SourceSHA256: strings.Repeat("a", 64)}
+	task := offlineCodeTask{Control: worktree.TaskControl{ControlRoot: project, Repository: repo}}
+	roots := []string{host, project, filepath.Join(repo, ".git"), storage, dir}
+	for _, check := range []struct {
+		name, source string
+		replaceIndex int
+		replacement  string
+		valid        bool
+	}{
+		{name: "original", source: profile.SourceSHA256, valid: true},
+		{name: "different profile", source: strings.Repeat("b", 64)},
+		{name: "different host", source: profile.SourceSHA256, replaceIndex: 0, replacement: dir},
+		{name: "different Git root", source: profile.SourceSHA256, replaceIndex: 2, replacement: dir},
+		{name: "different storage root", source: profile.SourceSHA256, replaceIndex: 3, replacement: dir},
+		{name: "unclean root", source: profile.SourceSHA256, replaceIndex: 4, replacement: dir + "/../" + filepath.Base(dir)},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			observed := slices.Clone(roots)
+			if check.replacement != "" {
+				observed[check.replaceIndex] = check.replacement
+			}
+			raw, err := json.Marshal(observed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preparation := admission.PreparationObservation{Source: admission.PreparationSource{Bindings: map[string]string{
+				"profile": check.source, "planned_roots": string(raw),
+			}}}
+			bound, err := offlineCodeWorkerResourceRoots(t.Context(), host, profile, task, preparation)
+			if check.valid && (err != nil || !slices.Equal(bound, roots)) || !check.valid && err == nil {
+				t.Fatalf("original resource roots = %v, %v; valid=%t", bound, err, check.valid)
+			}
+		})
 	}
 }

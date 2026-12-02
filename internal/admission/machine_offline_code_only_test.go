@@ -54,8 +54,19 @@ func offlineCodeOnlyProof(t *testing.T, proof MachineReclamation, receipt Offlin
 }
 
 func TestOfflineCodeOnlySettlementReadsBackTheSameOriginalLease(t *testing.T) {
-	budget, lease, proof, receipt := offlineCodeOnlyFixture(t)
+	previous, lease, proof, receipt := offlineCodeOnlyFixture(t)
 	proof = offlineCodeOnlyProof(t, proof, receipt)
+	budget := NewBudget(9)
+	if err := budget.BindMachineCapacity(previous.machine.dir, previous.machine.owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := budget.BindSharedQuota(previous.shared.dir, previous.shared.owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := budget.VerifyOfflineCodeOnlyWorkerLease(lease); err == nil || !strings.Contains(err.Error(), "original machine profile source unavailable") {
+		t.Fatalf("reopened ledger accepted a lease without its original profile: %v", err)
+	}
+	budget.BindResourceSource(lease.ContextID, lease.Binding.Runtime, previous.resourceSources[lease.ContextID].read)
 	if err := budget.VerifyOfflineCodeOnlyWorkerLease(lease); err != nil {
 		t.Fatal(err)
 	}
