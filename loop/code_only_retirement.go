@@ -39,12 +39,9 @@ func (l *Loop) RetireCodeOnly(ctx context.Context, scope CodeOnlyRetirement) err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	select {
-	case err := <-request.reply:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	// The original Loop owns the request after the unbuffered handoff. Keep
+	// the caller's fence until its callback and the Loop's reply have settled.
+	return <-request.reply
 }
 
 func (l *Loop) retireCodeOnly(ctx context.Context, scope CodeOnlyRetirement) error {

@@ -1,12 +1,64 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/poteto/noodle/internal/admission"
 	"github.com/poteto/noodle/internal/state"
+	"github.com/poteto/noodle/loop"
+	loopruntime "github.com/poteto/noodle/runtime"
 )
+
+func TestSelectedCodeRetirementRecordsIntentOnlyAtReclamation(t *testing.T) {
+	for _, effectErr := range []error{nil, errors.New("VM retirement requires readback")} {
+		name := "ready"
+		if effectErr != nil {
+			name = "unknown"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			plan := selectedCodeSettlement{Schema: 1, Commit: "0123456789012345678901234567890123456789"}
+			finishPath := filepath.Join(dir, "code-only-finish.json")
+			var intent loopruntime.SessionReadbackFileRef
+			reclaim := func(_ context.Context, ref loopruntime.SessionReadbackFileRef) (map[string]admission.MachineSettlementFile, error) {
+				var recorded selectedCodeSettlement
+				actual, err := loopruntime.ReadSessionReadbackFile(plan.intentPath(dir), &recorded)
+				if err != nil || ref != actual || recorded.Commit != plan.Commit {
+					t.Fatalf("reclamation began without the original commit intent: %v", err)
+				}
+				intent = ref
+				return nil, nil
+			}
+			busy := func(context.Context, loop.CodeOnlyRetirement) error { return loop.ErrReleaseBusy }
+			if err := executeSelectedCodeRetirement(t.Context(), dir, plan, dir, busy, reclaim); !errors.Is(err, loop.ErrReleaseBusy) {
+				t.Fatalf("original busy refusal was not retained: %v", err)
+			}
+			for _, path := range []string{plan.intentPath(dir), finishPath} {
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatalf("busy request recorded %s: %v", path, err)
+				}
+			}
+			quiescent := func(ctx context.Context, request loop.CodeOnlyRetirement) error {
+				if _, err := request.Reclaim(ctx); err != nil {
+					return err
+				}
+				return effectErr
+			}
+			if err := executeSelectedCodeRetirement(t.Context(), dir, plan, dir, quiescent, reclaim); !errors.Is(err, effectErr) {
+				t.Fatalf("expected original reclamation result %v, got %v", effectErr, err)
+			}
+			var finish selectedCodeResult
+			if _, err := loopruntime.ReadSessionReadbackFile(finishPath, &finish); err != nil || finish.Intent != intent || finish.Status != name {
+				t.Fatalf("original reclamation outcome was not bound to its immutable intent: %+v, %v", finish, err)
+			}
+		})
+	}
+}
 
 func TestSelectedCodeRetirementRoutingKeepsOriginalTaskState(t *testing.T) {
 	for _, row := range []struct {

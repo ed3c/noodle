@@ -160,12 +160,8 @@ func (h *noodleHost) startSelectedCodeRetirement(ctx context.Context, req hostRe
 	if checkout && offer.Tool == nil {
 		return errors.New("original code-only checkout requires the pinned Worktrunk")
 	}
-	if _, err = os.Lstat(filepath.Join(h.dir, "code-only-intent.json")); !os.IsNotExist(err) {
+	if _, err = os.Lstat(plan.intentPath(h.dir)); !os.IsNotExist(err) {
 		return errors.New("original code-only effect is pending readback")
-	}
-	intent, err := writeSelectedCodeFile(filepath.Join(h.dir, "code-only-intent.json"), plan)
-	if err != nil {
-		return err
 	}
 	results := make(chan error, 1)
 	h.codeOnlyResult = results
@@ -173,22 +169,48 @@ func (h *noodleHost) startSelectedCodeRetirement(ctx context.Context, req hostRe
 	go func() {
 		work, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		defer cancel()
-		err := owner.RetireCodeOnly(work, loop.CodeOnlyRetirement{
-			Binding: plan.Binding, Repository: task.control.Repository, Commit: plan.Commit, Stage: plan.Stage,
-			Outcome: plan.Outcome, Uncreated: plan.Uncreated, Reclaim: func(reclaimCtx context.Context) (map[string]admission.MachineSettlementFile, error) {
-				return reclaimSelectedCodeCheckout(reclaimCtx, task, plan, intent)
-			},
-		})
-		result := selectedCodeResult{Intent: intent, Status: "ready"}
-		if err != nil {
-			result.Status, result.Problem = "unknown", err.Error()
-		}
-		_, writeErr := writeSelectedCodeFile(filepath.Join(generationDir, "code-only-finish.json"), result)
 		// The Host actor consumes this result and alone begins normal shutdown.
 		// Even when the initiating CLI loses its reply this goroutine runs once.
-		results <- errors.Join(err, writeErr)
+		results <- executeSelectedCodeRetirement(work, generationDir, plan, task.control.Repository, owner.RetireCodeOnly,
+			func(reclaimCtx context.Context, intent loopruntime.SessionReadbackFileRef) (map[string]admission.MachineSettlementFile, error) {
+				return reclaimSelectedCodeCheckout(reclaimCtx, task, plan, intent)
+			})
 	}()
 	return nil
+}
+
+func executeSelectedCodeRetirement(ctx context.Context, dir string, plan selectedCodeSettlement, repository string,
+	retire func(context.Context, loop.CodeOnlyRetirement) error,
+	reclaim func(context.Context, loopruntime.SessionReadbackFileRef) (map[string]admission.MachineSettlementFile, error)) error {
+	var intent loopruntime.SessionReadbackFileRef
+	err := retire(ctx, loop.CodeOnlyRetirement{
+		Binding: plan.Binding, Repository: repository, Commit: plan.Commit, Stage: plan.Stage,
+		Outcome: plan.Outcome, Uncreated: plan.Uncreated, Reclaim: func(reclaimCtx context.Context) (map[string]admission.MachineSettlementFile, error) {
+			if err := reclaimCtx.Err(); err != nil {
+				return nil, err
+			}
+			// The original Loop has passed quiescence and readback checks.
+			// Persist the intent before the first reclamation effect.
+			ref, err := writeSelectedCodeFile(plan.intentPath(dir), plan)
+			if err != nil {
+				return nil, err
+			}
+			intent = ref
+			return reclaim(reclaimCtx, intent)
+		},
+	})
+	if intent.Path == "" {
+		if err == nil {
+			return errors.New("original code-only intent was not recorded")
+		}
+		return err
+	}
+	result := selectedCodeResult{Intent: intent, Status: "ready"}
+	if err != nil {
+		result.Status, result.Problem = "unknown", err.Error()
+	}
+	_, writeErr := writeSelectedCodeFile(filepath.Join(dir, "code-only-finish.json"), result)
+	return errors.Join(err, writeErr)
 }
 
 func reclaimSelectedCodeCheckout(ctx context.Context, task selectedCodeTask, plan selectedCodeSettlement,
