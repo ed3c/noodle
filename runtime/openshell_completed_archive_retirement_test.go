@@ -60,6 +60,27 @@ func TestColdCompletedSetVerifiesAllStoppedVMs(t *testing.T) {
 	if err = VerifyColdCompletedSessions(r.config.Profile, custody, sessions); err != nil {
 		t.Fatalf("both original stopped VMs should qualify independent of custody order: %v", err)
 	}
+	offlineCustody := custody
+	offlineCustody.Records = slices.Clone(custody.Records)
+	offlineCustody.Records[0].Task.OrderID = "second-order"
+	offlineCustody.Records[0].Worker.Identity.OrderID = "second-order"
+	offline := slices.Clone(sessions)
+	offline[0].OutcomeStatus = StatusCompleted
+	offline[1].OutcomeStatus = StatusCompleted
+	offline[1].Binding.OrderID = "second-order"
+	offline[1].Binding.WorktreePath = filepath.Join(filepath.Dir(binding.WorktreePath), "second-worktree")
+	offline[1].Binding.RetryCount = 0
+	if err := verifyColdStoppedSet(storage, offlineCustody.Records, offline,
+		func(ColdCompletedSession, OpenShellCustodyRecord) error { return nil }); err != nil {
+		t.Fatalf("exact stopped sessions from distinct orders must qualify for offline code-only retirement: %v", err)
+	}
+	if err := VerifyColdCompletedSessions(r.config.Profile, offlineCustody, offline); err == nil {
+		t.Fatal("original archived checkout accepted a second order")
+	}
+	offline[1].OutcomeStatus = "unknown"
+	if err := VerifyOfflineCodeOnlySessions(r.config.Profile, offlineCustody, offline); err == nil {
+		t.Fatal("offline retirement accepted an unknown original worker outcome")
+	}
 	for _, invalid := range [][]ColdCompletedSession{
 		{older}, {older, older}, {older, {Binding: newer.Binding, NativeAttemptID: newer.NativeAttemptID, SandboxID: older.SandboxID}},
 	} {
@@ -124,6 +145,70 @@ func TestColdCompletedSetVerifiesAllStoppedVMs(t *testing.T) {
 	err = owner.AcquireArchivedCheckoutMaintenance(t.Context(), r.config.Profile, "archive-maintenance", sessions, sources, beforeStart)
 	if err == nil || !strings.Contains(err.Error(), "retirement is already recorded") || offerCount != 0 || owner.attempted {
 		t.Fatalf("prior retirement reached the maintenance start offer: %v count=%d", err, offerCount)
+	}
+}
+
+func TestOfflineCodeOnlyReadbackPreservesPublishedProgressOutcome(t *testing.T) {
+	r, binding, fixture, storage := retirementRuntimeFixture(t, "completed")
+	offline, ref, err := ReadOfflineCodeOnlySession(t.Context(), r.config.RuntimeDir, r.config.ContextID, binding.WorktreePath, binding)
+	if err != nil || offline.OutcomeStatus != StatusCompleted || offline.CandidateHead == "" || ref.Path == "" {
+		t.Fatalf("offline readback did not preserve the original completed publication: %v %+v", err, offline)
+	}
+	disk := filepath.Join(storage.Root, "sandboxes", offline.SandboxID)
+	if err := os.MkdirAll(disk, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(disk, "stopped")
+	if err := os.WriteFile(marker, []byte("stopped\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	custody := fixture.owner.custody.Snapshot()
+	if err := VerifyOfflineCodeOnlySessions(r.config.Profile, custody, []ColdCompletedSession{offline}); err != nil {
+		t.Fatalf("offline verifier rejected the exact published session: %v", err)
+	}
+	if err := os.WriteFile(marker, []byte("running\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyOfflineCodeOnlySessions(r.config.Profile, custody, []ColdCompletedSession{offline}); err == nil || !strings.Contains(err.Error(), "stop marker differs") {
+		t.Fatalf("offline repeat readback accepted a changed stop marker: %v", err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyOfflineCodeOnlySessions(r.config.Profile, custody, []ColdCompletedSession{offline}); !os.IsNotExist(err) {
+		t.Fatalf("offline repeat readback accepted a missing stop marker: %v", err)
+	}
+	if err := os.WriteFile(marker, []byte("stopped\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var receipt openShellDispatchReceipt
+	if _, err := ReadSessionReadbackFile(ref.Path, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	receipt.ProgressHead, receipt.CandidateHead = receipt.CandidateHead, ""
+	receipt.Outcome.Status, receipt.Outcome.ExitCode, receipt.Outcome.HasDeliverable = StatusFailed, 1, false
+	receipt.Progress.ExitCode = 1
+	writeReadbackJSON(t, receipt.ProgressSource.Path, *receipt.Progress)
+	savedProgress, err := ReadSessionReadbackFile(receipt.ProgressSource.Path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt.ProgressSource = &savedProgress
+	writeReadbackJSON(t, ref.Path, receipt)
+	progress, _, err := ReadOfflineCodeOnlySession(t.Context(), r.config.RuntimeDir, r.config.ContextID, binding.WorktreePath, binding)
+	if err != nil || progress.OutcomeStatus != StatusFailed || progress.CandidateHead != offline.CandidateHead {
+		t.Fatalf("offline readback did not preserve the original failed publication: %v %+v", err, progress)
+	}
+	if err := VerifyOfflineCodeOnlySessions(r.config.Profile, custody, []ColdCompletedSession{progress}); err != nil {
+		t.Fatalf("offline verifier rejected original saved progress: %v", err)
+	}
+	if err := VerifyOfflineCodeOnlySessions(r.config.Profile, custody, []ColdCompletedSession{offline}); err == nil {
+		t.Fatal("offline verifier accepted a stale dispatch digest")
+	}
+	receipt.ProgressSource = nil
+	writeReadbackJSON(t, ref.Path, receipt)
+	if _, _, err := ReadOfflineCodeOnlySession(t.Context(), r.config.RuntimeDir, r.config.ContextID, binding.WorktreePath, binding); err == nil {
+		t.Fatal("offline readback accepted progress with missing source proof")
 	}
 }
 

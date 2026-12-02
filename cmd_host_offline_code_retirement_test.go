@@ -1,0 +1,235 @@
+package main
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/poteto/noodle/internal/admission"
+	loopruntime "github.com/poteto/noodle/runtime"
+	"github.com/poteto/noodle/worktree"
+	"github.com/poteto/noodle/worktree/archive"
+)
+
+func TestOfflineCodeOnlyOwnsOnlyTheStoppedSandboxInventory(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "openshell")
+	owned := filepath.Join(dir, "vm", "sandboxes", "selected")
+	if err := os.MkdirAll(owned, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string]string{filepath.Join(owned, "stopped"): "stopped\n", filepath.Join(owned, "overlay.ext4"): "fixture", filepath.Join(dir, "gateway.db"): "fixture"} {
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := offlineCodePlan{Root: root, Instance: "fixture", Tasks: []offlineCodeTask{{Session: loopruntime.ColdCompletedSession{SandboxID: "selected"}}}}
+	foreign := filepath.Join(dir, "vm", "sandboxes", "foreign")
+	if err := os.Mkdir(foreign, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reclaimOfflineCodeRuntime(plan, true); err == nil {
+		t.Fatal("foreign sandbox was eligible for deletion")
+	}
+	if _, err := os.Stat(filepath.Join(owned, "overlay.ext4")); err != nil {
+		t.Fatal("known storage was changed by refused plan", err)
+	}
+	if err := os.Remove(foreign); err != nil {
+		t.Fatal(err)
+	}
+	unexpected := filepath.Join(owned, "archive.tar")
+	if err := os.WriteFile(unexpected, []byte("preserve"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reclaimOfflineCodeRuntime(plan, true); err == nil {
+		t.Fatal("unverified data was eligible for deletion")
+	}
+	if err := os.Remove(unexpected); err != nil {
+		t.Fatal(err)
+	}
+	if present, err := reclaimOfflineCodeRuntime(plan, false); err != nil || !present {
+		t.Fatalf("stopped storage preview: %v %v", present, err)
+	}
+	if present, err := reclaimOfflineCodeRuntime(plan, true); err != nil || present {
+		t.Fatalf("stopped storage retirement: %v %v", present, err)
+	}
+	if present, err := reclaimOfflineCodeRuntime(plan, true); err != nil || present {
+		t.Fatalf("original retirement replay: %v %v", present, err)
+	}
+}
+
+func TestOfflineCodeOnlyPathTypes(t *testing.T) {
+	ids := map[string]bool{"selected": true}
+	for _, test := range []struct {
+		path string
+		mode fs.FileMode
+		want bool
+	}{
+		{"run/compute-driver.sock", fs.ModeSocket, true},
+		{"run/arbitrary.sock", fs.ModeSocket, false},
+		{"sandboxes/selected/overlay.ext4", fs.ModeSymlink, false},
+		{"sandboxes/selected/proxy-tls/ca-bundle.pem", 0, true},
+		{"sandboxes/selected/proxy-tls/another.pem", 0, false},
+	} {
+		if got := offlineCodeVMEntry(test.path, test.mode, ids); got != test.want {
+			t.Errorf("%s of type %s: got %v", test.path, test.mode, got)
+		}
+	}
+}
+
+func TestOfflineCodeOnlyAcceptsOnlyOwnCustodyLock(t *testing.T) {
+	const lock = "/native/openshell/custody/owner.lock"
+	for _, test := range []struct {
+		report string
+		want   bool
+	}{
+		{"", true},
+		{"p42\nf7\nn" + lock + "\n", true},
+		{"p43\nf7\nn" + lock + "\n", false},
+		{"p42\nf7\nn/native/openshell/gateway.db\n", false},
+		{"p42\nf7\nn" + lock + "\nlsof: incomplete scan\n", false},
+	} {
+		if got := offlineCodeHandleScan(test.report, 42, lock); got != test.want {
+			t.Errorf("unexpected open-file decision %v for %q", got, test.report)
+		}
+	}
+}
+
+func TestOfflineCodeResumeRequiresSameStorageOffer(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		offer, done    string
+		storagePresent bool
+		wantPhase      offlineCodeStoragePhase
+		wantError      bool
+	}{
+		{name: "first pass with storage", storagePresent: true, wantPhase: offlineCodeStoragePending},
+		{name: "interrupted before removal", offer: "original", storagePresent: true, wantPhase: offlineCodeStoragePending},
+		{name: "removal completed before checkpoint", offer: "original", wantPhase: offlineCodeStorageAbsent},
+		{name: "removal checkpoint saved before lease return", offer: "original", done: "original", wantPhase: offlineCodeStorageAbsent},
+		{name: "absent storage without offer", wantError: true},
+		{name: "stored completion without offer", done: "original", wantError: true},
+		{name: "storage returned after checkpoint", offer: "original", done: "original", storagePresent: true, wantError: true},
+		{name: "offer from another intent", offer: "different", wantError: true},
+		{name: "completion from another intent", offer: "original", done: "different", wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := canonicalRetirementTemp(t)
+			intent, err := writeSelectedCodeFile(filepath.Join(dir, "offline-code-only-intent.json"), map[string]string{"plan": "original"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, checkpoint := range []struct{ kind, path string }{
+				{test.offer, offlineCodeStorageOfferFile},
+				{test.done, offlineCodeStorageDoneFile},
+			} {
+				if checkpoint.kind == "" {
+					continue
+				}
+				source := intent
+				if checkpoint.kind == "different" {
+					source.SHA256 = strings.Repeat("c", 64)
+				}
+				if _, err := writeSelectedCodeFile(filepath.Join(dir, checkpoint.path), source); err != nil {
+					t.Fatal(err)
+				}
+			}
+			phase, err := offlineCodeStorageState(dir, intent, test.storagePresent)
+			if test.wantError {
+				if err == nil {
+					t.Fatalf("unverified storage state authorized continuation, phase %v", phase)
+				}
+			} else if err != nil || phase != test.wantPhase {
+				t.Fatalf("storage continuation state = %v, %v; want %v", phase, err, test.wantPhase)
+			}
+		})
+	}
+}
+
+func TestOfflineCodeResumeKeepsReappearedCheckoutAndRequiresExactBranch(t *testing.T) {
+	dir := canonicalRetirementTemp(t)
+	repo := filepath.Join(dir, "repo")
+	project := filepath.Join(dir, "control")
+	physical := filepath.Join(dir, "physical")
+	for _, path := range []string{repo, project, physical} {
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(physical, filepath.Join(project, ".worktrees")); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = retirementGitEnvironment()
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	git("init", "-q", "-b", "main")
+	commit := func(message string) string {
+		t.Helper()
+		git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", message)
+		return git("rev-parse", "HEAD")
+	}
+	old := commit("original code")
+	next := commit("advance main")
+	checkout := filepath.Join(physical, "worker")
+	git("worktree", "add", "-qb", "worker", checkout, old)
+	task := offlineCodeTask{SavedHead: old, Control: worktree.TaskControl{Repository: repo, ControlRoot: project},
+		Lease: admission.MachineSessionLease{ContextID: strings.Repeat("a", 32),
+			Binding: &admission.MachineSessionBinding{ProjectDir: project, WorktreePath: checkout}}}
+	if err := verifyOfflineCodeBranch(t.Context(), task); err != nil {
+		t.Fatalf("exact original branch before checkout removal: %v", err)
+	}
+	const reappeared = "original offline checkout is present after VM removal"
+	if _, err := reclaimOfflineCodeCheckout(t.Context(), loopruntime.SessionReadbackFileRef{}, archive.FileRef{}, dir,
+		task, offlineCodeStorageAbsent, func() error { t.Fatal("post-deletion resume attempted to prepare a Worktrunk effect"); return nil }); err == nil || err.Error() != reappeared {
+		t.Fatalf("post-deletion resume should preserve a reappeared checkout: %v", err)
+	}
+	if _, err := os.Stat(checkout); err != nil {
+		t.Fatalf("reappeared checkout should stay on disk: %v", err)
+	}
+	git("worktree", "remove", checkout)
+	intent, err := writeSelectedCodeFile(filepath.Join(dir, "offline-code-only-intent.json"), map[string]string{"plan": "original"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readCheckout := func(phase offlineCodeStoragePhase) (loopruntime.SessionReadbackFileRef, error) {
+		return reclaimOfflineCodeCheckout(t.Context(), intent, archive.FileRef{}, dir, task, phase, func() error {
+			return errors.New("absent checkout reached the Worktrunk effect")
+		})
+	}
+	if _, err := readCheckout(offlineCodeStorageAbsent); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("post-storage removal must require the existing checkout receipt: %v", err)
+	}
+	saved, err := readCheckout(offlineCodeStoragePending)
+	if err != nil {
+		t.Fatalf("lost checkout removal acknowledgment could not be independently read back: %v", err)
+	}
+	recovered, err := readCheckout(offlineCodeStorageAbsent)
+	if err != nil || recovered != saved {
+		t.Fatalf("exact original checkout receipt after storage removal: %+v, %v", recovered, err)
+	}
+	if err := verifyOfflineCodeBranch(t.Context(), task); err != nil {
+		t.Fatalf("exact original branch after checkout removal: %v", err)
+	}
+	git("update-ref", "refs/heads/worker", next, old)
+	if err := verifyOfflineCodeBranch(t.Context(), task); err == nil {
+		t.Fatal("a branch advanced after the original removal was accepted")
+	}
+	git("update-ref", "-d", "refs/heads/worker", next)
+	if err := verifyOfflineCodeBranch(t.Context(), task); err == nil {
+		t.Fatal("a branch deleted after the original removal was accepted")
+	}
+}

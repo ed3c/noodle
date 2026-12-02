@@ -14,6 +14,8 @@ import (
 type ColdCompletedSession struct {
 	Binding                                   CompletedSessionBinding
 	NativeAttemptID, SandboxID, CandidateHead string
+	OutcomeStatus                             SessionStatus           `json:",omitempty"`
+	OfflineDispatch                           *SessionReadbackFileRef `json:",omitempty"`
 }
 
 // ReadColdCompletedSession binds a canonical attempt to its original settled
@@ -38,7 +40,8 @@ func ReadColdCompletedSession(runtimeDir, contextID string, binding CompletedSes
 		identity.AttemptID != receipt.AttemptID || identity.Sandbox.SandboxID == "" {
 		return ColdCompletedSession{}, ref, fmt.Errorf("original cold dispatch sandbox differs: %s", binding.SessionID)
 	}
-	return ColdCompletedSession{binding, receipt.AttemptID, identity.Sandbox.SandboxID, receipt.CandidateHead}, ref, nil
+	return ColdCompletedSession{Binding: binding, NativeAttemptID: receipt.AttemptID,
+		SandboxID: identity.Sandbox.SandboxID, CandidateHead: receipt.CandidateHead}, ref, nil
 }
 
 // AcquireArchivedCheckoutMaintenance verifies all persisted stopped VM evidence
@@ -221,36 +224,53 @@ func archivedCheckoutGatewaySpec(profile OpenShellProfile) (OpenShellGatewaySpec
 // every persisted VM on startup, so nothing outside the exact stopped set may
 // exist, even if the lease to settle happens to name only one session.
 func VerifyColdCompletedSessions(profile OpenShellProfile, custody OpenShellCustodyState, sessions []ColdCompletedSession) error {
-	spec, err := archivedCheckoutGatewaySpec(profile)
-	if err != nil {
-		return err
-	}
-	if custody.Blocked != "" || len(sessions) == 0 || len(custody.Records) != len(sessions) || len(custody.PendingRetained) != 0 ||
-		custody.Binding != spec.Binding || custody.ControlRoot != spec.ControlRoot || !openShellCustodySupportsProfile(custody, spec) {
-		return fmt.Errorf("completed session recovery has unresolved or foreign custody")
-	}
-	if err := validateOpenShellCustodyLedger(custody); err != nil {
-		return err
-	}
-	if custody.Handover != nil {
-		if err := verifyCustodyHandover(*custody.Handover, custody); err != nil {
-			return err
-		}
-	}
-	for _, credential := range custody.Credentials {
-		if credential.Pending != nil || credential.SourceReadPending ||
-			(!credential.InstallationObserved && (credential.MutationID != "" || len(credential.TargetReceipts) != 0)) {
-			return fmt.Errorf("original archived checkout Gateway has an unresolved credential effect")
-		}
-	}
-	storage, err := openShellVMStorageForProfile(profile)
+	storage, err := verifyColdCompletedCustody(profile, custody, len(sessions))
 	if err != nil {
 		return err
 	}
 	return verifyColdCompletedSet(storage, custody.Records, sessions)
 }
 
+func verifyColdCompletedCustody(profile OpenShellProfile, custody OpenShellCustodyState, sessions int) (openShellVMStorage, error) {
+	var none openShellVMStorage
+	spec, err := archivedCheckoutGatewaySpec(profile)
+	if err != nil {
+		return none, err
+	}
+	if custody.Blocked != "" || sessions == 0 || len(custody.Records) != sessions || len(custody.PendingRetained) != 0 ||
+		custody.Binding != spec.Binding || custody.ControlRoot != spec.ControlRoot || !openShellCustodySupportsProfile(custody, spec) {
+		return none, fmt.Errorf("completed session recovery has unresolved or foreign custody")
+	}
+	if err := validateOpenShellCustodyLedger(custody); err != nil {
+		return none, err
+	}
+	if custody.Handover != nil {
+		if err := verifyCustodyHandover(*custody.Handover, custody); err != nil {
+			return none, err
+		}
+	}
+	for _, credential := range custody.Credentials {
+		if credential.Pending != nil || credential.SourceReadPending ||
+			(!credential.InstallationObserved && (credential.MutationID != "" || len(credential.TargetReceipts) != 0)) {
+			return none, fmt.Errorf("original archived checkout Gateway has an unresolved credential effect")
+		}
+	}
+	return openShellVMStorageForProfile(profile)
+}
+
 func verifyColdCompletedSet(storage openShellVMStorage, records []OpenShellCustodyRecord, sessions []ColdCompletedSession) error {
+	for i, session := range sessions {
+		binding, first := session.Binding, sessions[0].Binding
+		if binding.RetryCount != i || binding.OrderID != first.OrderID || binding.StageIndex != first.StageIndex ||
+			binding.WorktreePath != first.WorktreePath {
+			return fmt.Errorf("original completed archived checkout attempt set differs")
+		}
+	}
+	return verifyColdStoppedSet(storage, records, sessions, nil)
+}
+
+func verifyColdStoppedSet(storage openShellVMStorage, records []OpenShellCustodyRecord, sessions []ColdCompletedSession,
+	verifyOffline func(ColdCompletedSession, OpenShellCustodyRecord) error) error {
 	if len(records) != len(sessions) {
 		return fmt.Errorf("original custody session count differs")
 	}
@@ -261,10 +281,9 @@ func verifyColdCompletedSet(storage openShellVMStorage, records []OpenShellCusto
 	present := make(map[string]bool, len(records))
 	sandboxes, nativeAttempts, sessionIDs := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	root := filepath.Join(storage.Root, "sandboxes")
-	for i, session := range sessions {
-		binding, first := session.Binding, sessions[0].Binding
-		if binding.RetryCount != i || binding.OrderID != first.OrderID || binding.StageIndex != first.StageIndex ||
-			binding.WorktreePath != first.WorktreePath || session.CandidateHead == "" ||
+	for _, session := range sessions {
+		binding := session.Binding
+		if session.CandidateHead == "" || session.NativeAttemptID == "" || binding.SessionID == "" ||
 			nativeAttempts[session.NativeAttemptID] || sessionIDs[binding.SessionID] {
 			return fmt.Errorf("original completed archived checkout attempt set differs")
 		}
@@ -277,15 +296,33 @@ func verifyColdCompletedSet(storage openShellVMStorage, records []OpenShellCusto
 		}
 		delete(byTask, task)
 		sandboxes[id] = true
-		if err := validateCompletedRecord(record, record.Worker.Identity); err != nil {
+		verifyRecord := validateCompletedRecord
+		if verifyOffline != nil && (session.OutcomeStatus == StatusFailed || session.OutcomeStatus == StatusCancelled) {
+			verifyRecord = validateProgressRecord
+		}
+		if err := verifyRecord(record, record.Worker.Identity); err != nil {
 			return err
 		}
-		if record.Retirement != nil {
+		if verifyOffline != nil {
+			if err := verifyOffline(session, record); err != nil {
+				return err
+			}
+		}
+		if record.Retirement != nil && (verifyOffline == nil || !record.Retirement.Retired || record.Retirement.Storage != storage) {
 			return fmt.Errorf("original sandbox retirement is already recorded: %s", id)
 		}
 		exists, err := storage.sandboxPresent(id)
 		if err != nil {
 			return err
+		}
+		if record.Retirement != nil {
+			if exists {
+				return fmt.Errorf("original previously retired sandbox still has storage: %s", id)
+			}
+			if err := VerifySessionReadbackFiles(record.Retirement.Sources); err != nil {
+				return err
+			}
+			continue
 		}
 		if !exists {
 			return fmt.Errorf("original stopped sandbox storage is missing: %s", id)

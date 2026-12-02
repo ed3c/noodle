@@ -1,0 +1,116 @@
+package runtime
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+
+	"github.com/poteto/noodle/internal/workspaceartifacts"
+)
+
+// ReadOfflineCodeOnlySession observes a sealed result or saved progress and
+// its original publication without contacting the former Host or Gateway.
+// The caller still owns the Git branch, lease and exclusive offline fence.
+func ReadOfflineCodeOnlySession(ctx context.Context, runtimeDir, contextID, repository string, binding CompletedSessionBinding) (ColdCompletedSession, SessionReadbackFileRef, error) {
+	var empty ColdCompletedSession
+	var ref SessionReadbackFileRef
+	if !filepath.IsAbs(runtimeDir) || !filepath.IsAbs(repository) || !filepath.IsAbs(binding.WorktreePath) ||
+		contextID == "" || binding.OrderID == "" || binding.SessionID == "" || filepath.Base(binding.SessionID) != binding.SessionID ||
+		binding.SessionID == "." || binding.SessionID == ".." || binding.StageIndex < 0 || binding.RetryCount < 0 {
+		return empty, ref, fmt.Errorf("offline code-only dispatch binding is incomplete")
+	}
+	dir := filepath.Join(runtimeDir, "sessions", binding.SessionID)
+	var receipt openShellDispatchReceipt
+	ref, err := ReadSessionReadbackFile(filepath.Join(dir, "openshell-dispatch.json"), &receipt)
+	if err != nil {
+		return empty, ref, err
+	}
+	if receipt.Version != 1 || receipt.ContextID != contextID || receipt.OrderID != binding.OrderID ||
+		receipt.SessionID != binding.SessionID || receipt.Target != binding.WorktreePath || receipt.AttemptID == "" ||
+		receipt.Phase != "settled" || receipt.Error != "" || receipt.Worker == nil || receipt.Maintenance != nil ||
+		receipt.Worker.Boundary != OpenShellBoundaryStopped || receipt.Worker.StopPending || receipt.Worker.StopError != "" || receipt.ProgressSource == nil {
+		return empty, ref, fmt.Errorf("offline code-only dispatch is not a settled publication: %s", binding.SessionID)
+	}
+	identity := receipt.Worker.Identity
+	if identity.OrderID != binding.OrderID || identity.SessionID != binding.SessionID ||
+		identity.AttemptID != receipt.AttemptID || identity.Sandbox.SandboxID == "" {
+		return empty, ref, fmt.Errorf("offline code-only dispatch sandbox differs: %s", binding.SessionID)
+	}
+	var head string
+	switch receipt.Outcome.Status {
+	case StatusCompleted:
+		if receipt.Outcome.ExitCode == 0 && receipt.Outcome.HasDeliverable && receipt.ProgressHead == "" {
+			head = receipt.CandidateHead
+		}
+	case StatusCancelled, StatusFailed:
+		if !receipt.Outcome.HasDeliverable && receipt.CandidateHead == "" {
+			head = receipt.ProgressHead
+		}
+	}
+	if head == "" {
+		return empty, ref, fmt.Errorf("offline code-only dispatch has no original published commit: %s", binding.SessionID)
+	}
+	if err := verifyCleanupProgressArchives(ctx, dir, receipt); err != nil {
+		return empty, ref, err
+	}
+	if err := workspaceartifacts.VerifyRetainedPublication(ctx, repository, receipt.Baseline, receipt.Delivery, head); err != nil {
+		return empty, ref, err
+	}
+	if err := VerifySessionReadbackFiles(map[string]SessionReadbackFileRef{"dispatch": ref, "progress": *receipt.ProgressSource}); err != nil {
+		return empty, ref, err
+	}
+	return ColdCompletedSession{Binding: binding, NativeAttemptID: receipt.AttemptID, SandboxID: identity.Sandbox.SandboxID,
+		CandidateHead: head, OutcomeStatus: receipt.Outcome.Status, OfflineDispatch: &ref}, ref, nil
+}
+
+// VerifyOfflineCodeOnlySessions checks the original stopped VM inventory for a
+// whole inactive Gateway. Sessions from different orders may share it, but none
+// can be omitted. This check proves neither executable absence nor retirement.
+func VerifyOfflineCodeOnlySessions(profile OpenShellProfile, custody OpenShellCustodyState, sessions []ColdCompletedSession) error {
+	for _, session := range sessions {
+		switch session.OutcomeStatus {
+		case StatusCompleted, StatusCancelled, StatusFailed:
+		default:
+			return fmt.Errorf("offline code-only session has unknown original outcome: %s", session.Binding.SessionID)
+		}
+	}
+	storage, err := verifyColdCompletedCustody(profile, custody, len(sessions))
+	if err != nil {
+		return err
+	}
+	return verifyColdStoppedSet(storage, custody.Records, sessions, verifyOfflineDispatchCustody)
+}
+
+func verifyOfflineDispatchCustody(session ColdCompletedSession, record OpenShellCustodyRecord) error {
+	var receipt openShellDispatchReceipt
+	if session.OfflineDispatch == nil {
+		return fmt.Errorf("offline code-only session is missing original dispatch: %s", session.Binding.SessionID)
+	}
+	ref, err := ReadSessionReadbackFile(session.OfflineDispatch.Path, &receipt)
+	if err != nil {
+		return err
+	}
+	if ref != *session.OfflineDispatch || receipt.Worker == nil || receipt.Worker.Identity != record.Worker.Identity ||
+		receipt.Outcome.Status != session.OutcomeStatus || receipt.Target != session.Binding.WorktreePath ||
+		filepath.Base(ref.Path) != "openshell-dispatch.json" || filepath.Base(filepath.Dir(ref.Path)) != session.Binding.SessionID {
+		return fmt.Errorf("offline code-only dispatch and native custody differ: %s", session.Binding.SessionID)
+	}
+	head := receipt.CandidateHead
+	if session.OutcomeStatus != StatusCompleted {
+		head = receipt.ProgressHead
+	}
+	if head != session.CandidateHead {
+		return fmt.Errorf("offline code-only original publication changed: %s", session.Binding.SessionID)
+	}
+	stopID := ""
+	if record.ProgressStop != nil {
+		stopID = record.ProgressStop.Command.RequestID
+	}
+	if _, err := readSavedProgress(filepath.Dir(ref.Path), receipt, record.Exec.Command, stopID); err != nil {
+		return err
+	}
+	if receipt.Progress.ExitCode != receipt.Outcome.ExitCode {
+		return fmt.Errorf("offline code-only original harness outcome differs: %s", session.Binding.SessionID)
+	}
+	return nil
+}

@@ -38,6 +38,10 @@ const retainedFailedReviewCheckout = "retained_failed_review"
 // CodeOnlyCheckout settles an exact stopped local worker without accepting its task.
 const CodeOnlyCheckout = "code_only_checkout"
 
+// OfflineHostStorageAbsent records an excluded Host's physically reclaimed
+// storage. It is distinct from a native DeleteSandbox acknowledgement.
+const OfflineHostStorageAbsent = "offline_host_storage_absent"
+
 // The original cleanup actor supplies its source-bound reclamation and runtime
 // reader result. A completed worker, removed checkout or native ACK alone cannot
 // produce this proof.
@@ -81,6 +85,9 @@ func validateMachineReclamation(proof MachineReclamation) error {
 	}
 	if proof.CheckoutOperation == "" {
 		return errors.New("original checkout reclamation operation missing")
+	}
+	if proof.NativeDeletionOutcome == OfflineHostStorageAbsent && proof.CheckoutOperation != CodeOnlyCheckout {
+		return errors.New("offline Host storage evidence requires code-only checkout settlement")
 	}
 	required := []string{"checkout_packet", "checkout_removal", "checkout_verification_release"}
 	if proof.CheckoutOperation == RetainedRejectedReviewCheckout {
@@ -591,6 +598,9 @@ func (b *Budget) SettleMachineSession(original MachineSessionLease, proof Machin
 			return false, err
 		}
 		if err := verifyMachineSettlementFiles(proof.Sources); err != nil {
+			return false, err
+		}
+		if err := verifyOfflineCodeOnlySettlementReceipt(original, proof); err != nil {
 			return false, err
 		}
 		lease.Settlement = &proof
