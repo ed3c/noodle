@@ -62,6 +62,11 @@ mTLS 連線設定重新讀回原 workspace 與 provider。當期讀回可提供
 OpenShell gateway 登入各自有自己的 Owner。只有 Source 重新提供該 route
 所需的憑證，原 attempt 才進入 Worker 建立。
 
+`host maintenance source-reconnect` 以原 Source 計畫與實例讀回登入服務。
+讀回可核對同一維護批次的原始設定歸檔，即使舊業務工作樹已回收。
+原 Source 程序、監聽端點和資料庫仍需各自確認。命令只回傳現況和所缺的
+原 Owner 證據，冷啟動仍沿原常駐資源 admission 與啟動續行。
+
 每次 Target mutation 前，原 custody 以 schema v5 保存來源綁定、原 request ID 與加密 payload。未知的 Target 回覆保留同一筆請求；超過原服務的 24 小時去重界線後，不換新 ID 重播。
 每次 Source getter 前，原 custody 保存本次選鍵與實際 refresh owner 的非秘密證據。回覆遺失時，只核對該次實際 owner；不從 profile 全部 aliases 猜出不存在的 owner。舊 pending 缺少這份證據時保留 unknown，不補造。
 一般 receipt 與 log 不保存 token。解密依賴該任務 gateway 原 mTLS private key；該 key 與 custody 必須一起保留，不能用另一個 Host 的 key 接管。
