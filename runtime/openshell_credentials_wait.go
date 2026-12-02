@@ -6,6 +6,15 @@ import (
 	"time"
 )
 
+const openShellCredentialReadbackTimeout = 10 * time.Second
+
+func (o *OpenShellGateway) recoverCredentialSource(ctx context.Context, source OpenShellCredentialSource) (OpenShellSourceLaunchResult, error) {
+	if o.credentialSourceRecovery != nil {
+		return o.credentialSourceRecovery(ctx, source)
+	}
+	return RecoverOpenShellSource(ctx, source, true)
+}
+
 // Waiting stays in the original pre-Create session. Each observation is bounded;
 // an uncertain effect still uses its persisted source readback/native request ID.
 func (s *openShellSession) waitCredentials(ctx context.Context, providers []string) (func(), error) {
@@ -19,19 +28,33 @@ func (s *openShellSession) waitCredentials(ctx context.Context, providers []stri
 		}
 	}()
 	backoff := 500 * time.Millisecond // same initial observation interval as provider readiness
+	recoveryObserved := false
+	gateway := s.owner.config.Gateway
+	source := gateway.spec.CredentialSource
+	if gateway.credentialTLS != nil {
+		// The Source auth maintenance flow owns any change to the frozen transport.
+		source = nil
+	}
 	for {
 		if err := waitCtx.Err(); err != nil {
 			return nil, err
 		}
-		op, stop := context.WithTimeout(waitCtx, 10*time.Second)
-		release, err := s.owner.config.Gateway.EnsureCredentials(op, providers)
+		op, stop := context.WithTimeout(waitCtx, openShellCredentialReadbackTimeout)
+		release, err := gateway.EnsureCredentials(op, providers)
 		stop()
 		if err == nil {
 			if waitCtx.Err() != nil {
 				release()
 				return nil, waitCtx.Err()
 			}
+			var effects []string
+			if source != nil {
+				effects = reconcileOpenShellSourceLaunch(waitCtx, *source)
+			}
 			s.mu.Lock()
+			if recovery := s.receipt.CredentialSourceRecovery; recovery != nil {
+				recovery.Effects = append(recovery.Effects, effects...)
+			}
 			if s.receipt.Phase == "credential_waiting" {
 				s.receipt.Error = ""
 				s.receipt.CredentialWaitReason = ""
@@ -58,6 +81,29 @@ func (s *openShellSession) waitCredentials(ctx context.Context, providers []stri
 		s.mu.Unlock()
 		if persistErr != nil {
 			return nil, persistErr
+		}
+		select {
+		case <-s.stopRequested:
+			return nil, context.Canceled
+		case <-waitCtx.Done():
+			return nil, waitCtx.Err()
+		default:
+		}
+		if !recoveryObserved && waiting.reason == credentialSourceUnavailable && source != nil {
+			recoveryObserved = true
+			recoveryCtx, finishRecovery := context.WithTimeout(waitCtx, 5*time.Second)
+			result, recoveryErr := gateway.recoverCredentialSource(recoveryCtx, *source)
+			finishRecovery()
+			if recoveryErr != nil && result.Status == "" {
+				result.Status = "unknown"
+			}
+			s.mu.Lock()
+			s.receipt.CredentialSourceRecovery = &result
+			err := s.persistLocked()
+			s.mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
 		}
 		timer := time.NewTimer(backoff)
 		select {

@@ -33,13 +33,29 @@ type sourceReconnectStatus struct {
 }
 
 func newHostSourceReconnectCmd() *cobra.Command {
-	var planPath, expected string
+	var planPath, expected, launchAgent, profile string
+	var registeredSource, apply bool
 	cmd := &cobra.Command{
 		Use:   "source-reconnect",
-		Short: "Observe reconnect eligibility of the original Source service generation",
+		Short: "Inspect or recover the original OpenShell credential source",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			result, err := observeSourceReconnect(cmd.Context(), planPath, expected)
+			var result any
+			var err error
+			switch {
+			case registeredSource || cmd.Flags().Changed("register-launch-agent"):
+				if cmd.Flags().Changed("plan") || cmd.Flags().Changed("expected-source-instance") {
+					return errors.New("registered credential source and original generation readback are separate modes")
+				}
+				if cmd.Flags().Changed("register-launch-agent") && (apply || !filepath.IsAbs(launchAgent)) {
+					return errors.New("registration requires an absolute LaunchAgent path and cannot use --apply")
+				}
+				result, err = reconnectRegisteredSource(cmd.Context(), profile, launchAgent, apply)
+			case cmd.Flags().Changed("profile") || cmd.Flags().Changed("apply"):
+				return errors.New("--profile and --apply require the registered credential source mode")
+			default:
+				result, err = observeSourceReconnect(cmd.Context(), planPath, expected)
+			}
 			if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(result); encodeErr != nil {
 				return encodeErr
 			}
@@ -48,9 +64,36 @@ func newHostSourceReconnectCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&planPath, "plan", "", "Original Source service maintenance plan")
 	cmd.Flags().StringVar(&expected, "expected-source-instance", "", "Exact currently selected Source service generation")
-	_ = cmd.MarkFlagRequired("plan")
-	_ = cmd.MarkFlagRequired("expected-source-instance")
+	cmd.Flags().BoolVar(&registeredSource, "registered-source", false, "Inspect the original credential source selected by the Goal Host profile")
+	cmd.Flags().BoolVar(&apply, "apply", false, "Start the exact registered user service if the original endpoint is down")
+	cmd.Flags().StringVar(&launchAgent, "register-launch-agent", "", "Register an existing user LaunchAgent once for automatic recovery")
+	cmd.Flags().StringVar(&profile, "profile", "", "Absolute Goal Host profile path (defaults to the installed template)")
 	return cmd
+}
+
+func reconnectRegisteredSource(ctx context.Context, profile, launchAgent string, apply bool) (loopruntime.OpenShellSourceLaunchResult, error) {
+	var result loopruntime.OpenShellSourceLaunchResult
+	if profile != "" && !filepath.IsAbs(profile) {
+		return result, errors.New("Goal Host profile path must be absolute")
+	}
+	ref, loaded, err := readGoalHostTemplate(profile)
+	if err != nil {
+		return result, err
+	}
+	if err := loopruntime.VerifySessionReadbackFiles(map[string]loopruntime.SessionReadbackFileRef{"profile": ref}); err != nil {
+		return result, err
+	}
+	if err := loopruntime.VerifyOpenShellProfile(loaded); err != nil {
+		return result, err
+	}
+	source := loaded.CredentialOrigin
+	if source.BindingSHA256 == "" {
+		return result, errors.New("Goal Host profile has no original OpenShell credential source")
+	}
+	if launchAgent != "" {
+		return loopruntime.RegisterOpenShellSourceLaunch(ctx, source, launchAgent)
+	}
+	return loopruntime.RecoverOpenShellSource(ctx, source, apply)
 }
 
 func observeSourceReconnect(ctx context.Context, planPath, expected string) (sourceReconnectStatus, error) {

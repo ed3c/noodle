@@ -481,7 +481,12 @@ func (o *OpenShellGateway) deliverCredentialRow(ctx context.Context, r *OpenShel
 	scope := &dm.WorkspaceSelector{Selection: &dm.WorkspaceSelector_Workspace{Workspace: source.Workspace}}
 	response, err := o.credentialClient.GetProvider(ctx, &pb.GetProviderRequest{WorkspaceScope: scope, Name: provider})
 	if err != nil {
-		return credentialFailure("source provider", err)
+		failure := credentialFailure("source provider", err)
+		var waiting *openShellCredentialWaiting
+		if (r.SourceReadPending || r.Pending != nil) && errors.As(failure, &waiting) && waiting.reason == credentialSourceUnavailable {
+			return credentialWaiting(waiting.message)
+		}
+		return failure
 	}
 	p := response.GetProvider()
 	if p.GetMetadata().GetId() == "" || p.GetMetadata().GetName() != provider || p.GetMetadata().GetWorkspace() != source.Workspace {

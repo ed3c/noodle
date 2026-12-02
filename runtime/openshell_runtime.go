@@ -149,9 +149,10 @@ func (r *OpenShellRuntime) Dispatch(ctx context.Context, req DispatchRequest) (S
 }
 
 type openShellDispatchReceipt struct {
-	CredentialWaitError                                            string               `json:",omitempty"`
-	CredentialWaitReason                                           credentialWaitReason `json:",omitempty"`
-	PublicationScratchError                                        string               `json:",omitempty"`
+	CredentialWaitError                                            string                       `json:",omitempty"`
+	CredentialWaitReason                                           credentialWaitReason         `json:",omitempty"`
+	CredentialSourceRecovery                                       *OpenShellSourceLaunchResult `json:",omitempty"`
+	PublicationScratchError                                        string                       `json:",omitempty"`
 	ProfileSHA256                                                  string
 	CandidateHead                                                  string
 	ProgressHead                                                   string

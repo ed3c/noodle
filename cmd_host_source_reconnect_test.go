@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/poteto/noodle/internal/admission"
@@ -43,6 +45,29 @@ func TestSourceReconnectRequiresAnExplicitOriginalGeneration(t *testing.T) {
 	cmd.SetArgs([]string{"--plan", "/original/source.json"})
 	if err := cmd.Execute(); err == nil {
 		t.Fatal("Source scope inferred from the machine without an original generation")
+	}
+}
+
+func TestSourceReconnectRejectsAmbiguousEffects(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"mixed owners", []string{"--registered-source", "--plan", "/original/source.json"}, "separate modes"},
+		{"implicit start", []string{"--apply"}, "registered credential source mode"},
+		{"registration and start", []string{"--register-launch-agent", "/original/source.plist", "--apply"}, "cannot use --apply"},
+		{"relative profile", []string{"--registered-source", "--profile", "source.json"}, "profile path must be absolute"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := newHostSourceReconnectCmd()
+			cmd.SetOut(new(bytes.Buffer))
+			cmd.SetErr(new(bytes.Buffer))
+			cmd.SetArgs(test.args)
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("expected %q, got %v", test.want, err)
+			}
+		})
 	}
 }
 

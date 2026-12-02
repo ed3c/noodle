@@ -74,6 +74,8 @@ type OpenShellGateway struct {
 	// the Target key used for credential replay. Only the auth factory sets it.
 	credentialTLS *OpenShellTLS
 	credentialNow func() time.Time
+
+	credentialSourceRecovery func(context.Context, OpenShellCredentialSource) (OpenShellSourceLaunchResult, error)
 }
 
 // NewOpenShellGateway reserves canonical local custody before any service spawn.
