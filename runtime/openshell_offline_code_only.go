@@ -2,9 +2,11 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 
+	pb "github.com/NVIDIA/OpenShell/sdk/go/proto/openshellv1"
 	"github.com/poteto/noodle/internal/workspaceartifacts"
 )
 
@@ -79,6 +81,67 @@ func VerifyOfflineCodeOnlySessions(profile OpenShellProfile, custody OpenShellCu
 		return err
 	}
 	return verifyColdStoppedSet(storage, custody.Records, sessions, verifyOfflineDispatchCustody)
+}
+
+// VerifyOfflineCodeOnlyStoppedSession refreshes the stop evidence for the one
+// checkout about to be removed. The caller first verified the whole immutable
+// custody and will verify the full inventory again before VM removal.
+func VerifyOfflineCodeOnlyStoppedSession(profile OpenShellProfile, custody OpenShellCustodyState, session ColdCompletedSession) error {
+	if session.CandidateHead == "" || session.SandboxID == "" || session.NativeAttemptID == "" || session.Binding.SessionID == "" {
+		return fmt.Errorf("original offline stopped session is incomplete")
+	}
+	subject := OpenShellTask{session.Binding.OrderID, session.NativeAttemptID, session.Binding.SessionID}
+	for _, record := range custody.Records {
+		if record.Task != subject {
+			continue
+		}
+		if record.Retirement != nil || record.Worker.Identity.Sandbox.SandboxID != session.SandboxID {
+			return fmt.Errorf("original offline stopped sandbox differs: %s", session.SandboxID)
+		}
+		switch session.OutcomeStatus {
+		case StatusCompleted:
+			if err := validateCompletedRecord(record, record.Worker.Identity); err != nil {
+				return err
+			}
+		case StatusFailed, StatusCancelled:
+			if err := validateProgressRecord(record, record.Worker.Identity); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("original offline code-only session outcome is unknown")
+		}
+		if err := verifyOfflineDispatchCustody(session, record); err != nil {
+			return err
+		}
+		storage, err := openShellVMStorageForProfile(profile)
+		if err != nil {
+			return err
+		}
+		if present, err := storage.sandboxPresent(session.SandboxID); err != nil || !present {
+			return errors.Join(fmt.Errorf("original stopped sandbox storage is missing: %s", session.SandboxID), err)
+		}
+		return verifyPersistedVMStop(filepath.Join(storage.Root, "sandboxes"), session.SandboxID)
+	}
+	return fmt.Errorf("original offline stopped session differs: %s", subject.SessionID)
+}
+
+// VerifyOfflineArchivedCheckoutCustody binds a prior machine settlement to its
+// immutable per-session native retirement inside the current custody ledger.
+// The caller still verifies the physical inventory through the full stop set.
+func VerifyOfflineArchivedCheckoutCustody(custody OpenShellCustodyState, session ColdCompletedSession, outcome string) error {
+	for _, record := range custody.Records {
+		if record.Task != (OpenShellTask{session.Binding.OrderID, session.NativeAttemptID, session.Binding.SessionID}) {
+			continue
+		}
+		retirement := record.Retirement
+		if session.OfflineDispatch == nil || record.Worker.Identity.Sandbox.SandboxID != session.SandboxID || retirement == nil ||
+			!retirement.Retired || !retirement.Acknowledged || pb.DeletionOutcome(retirement.Outcome).String() != outcome ||
+			retirement.Sources["openshell-dispatch.json"] != *session.OfflineDispatch {
+			break
+		}
+		return VerifySessionReadbackFiles(retirement.Sources)
+	}
+	return fmt.Errorf("original offline archived checkout native retirement differs: %s", session.Binding.SessionID)
 }
 
 func verifyOfflineDispatchCustody(session ColdCompletedSession, record OpenShellCustodyRecord) error {

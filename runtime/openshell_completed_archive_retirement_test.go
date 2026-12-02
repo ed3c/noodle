@@ -166,17 +166,26 @@ func TestOfflineCodeOnlyReadbackPreservesPublishedProgressOutcome(t *testing.T) 
 	if err := VerifyOfflineCodeOnlySessions(r.config.Profile, custody, []ColdCompletedSession{offline}); err != nil {
 		t.Fatalf("offline verifier rejected the exact published session: %v", err)
 	}
+	if err := VerifyOfflineCodeOnlyStoppedSession(r.config.Profile, custody, offline); err != nil {
+		t.Fatalf("offline checkout verifier rejected the exact published session: %v", err)
+	}
 	if err := os.WriteFile(marker, []byte("running\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := VerifyOfflineCodeOnlySessions(r.config.Profile, custody, []ColdCompletedSession{offline}); err == nil || !strings.Contains(err.Error(), "stop marker differs") {
 		t.Fatalf("offline repeat readback accepted a changed stop marker: %v", err)
 	}
+	if err := VerifyOfflineCodeOnlyStoppedSession(r.config.Profile, custody, offline); err == nil || !strings.Contains(err.Error(), "stop marker differs") {
+		t.Fatalf("offline checkout verifier accepted a changed stop marker: %v", err)
+	}
 	if err := os.Remove(marker); err != nil {
 		t.Fatal(err)
 	}
 	if err := VerifyOfflineCodeOnlySessions(r.config.Profile, custody, []ColdCompletedSession{offline}); !os.IsNotExist(err) {
 		t.Fatalf("offline repeat readback accepted a missing stop marker: %v", err)
+	}
+	if err := VerifyOfflineCodeOnlyStoppedSession(r.config.Profile, custody, offline); !os.IsNotExist(err) {
+		t.Fatalf("offline checkout verifier accepted a missing stop marker: %v", err)
 	}
 	if err := os.WriteFile(marker, []byte("stopped\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -209,6 +218,33 @@ func TestOfflineCodeOnlyReadbackPreservesPublishedProgressOutcome(t *testing.T) 
 	writeReadbackJSON(t, ref.Path, receipt)
 	if _, _, err := ReadOfflineCodeOnlySession(t.Context(), r.config.RuntimeDir, r.config.ContextID, binding.WorktreePath, binding); err == nil {
 		t.Fatal("offline readback accepted progress with missing source proof")
+	}
+}
+
+func TestOfflineCodeOnlyMixedHostPreservesThePriorArchiveProof(t *testing.T) {
+	r, binding, fixture, _ := retirementRuntimeFixture(t, "completed")
+	session, dispatch, err := ReadOfflineCodeOnlySession(t.Context(), r.config.RuntimeDir, r.config.ContextID, binding.WorktreePath, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources := archiveRetirementFixtureSources(t, fixture.root)
+	sources["openshell-dispatch.json"] = dispatch
+	custody := fixture.owner.custody.Snapshot()
+	outcome := pb.DeletionOutcome_DELETION_OUTCOME_COMPLETED
+	custody.Records[0].Retirement = &openShellVMRetirement{
+		Acknowledged: true, Retired: true, Outcome: int32(outcome), Sources: sources,
+	}
+	if err := VerifyOfflineArchivedCheckoutCustody(custody, session, outcome.String()); err != nil {
+		t.Fatalf("mixed Host rejected the exact original archived session: %v", err)
+	}
+	if err := VerifyOfflineArchivedCheckoutCustody(custody, session, pb.DeletionOutcome_DELETION_OUTCOME_ACCEPTED.String()); err == nil {
+		t.Fatal("mixed Host accepted a different archived deletion outcome")
+	}
+	if err := os.WriteFile(sources["canonical_snapshot"].Path, []byte("changed archive source"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyOfflineArchivedCheckoutCustody(custody, session, outcome.String()); err == nil {
+		t.Fatal("mixed Host accepted a changed immutable archive source")
 	}
 }
 

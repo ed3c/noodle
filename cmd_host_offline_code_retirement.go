@@ -185,16 +185,21 @@ func settleOfflineCodeHost(ctx context.Context, machine string, plan offlineCode
 	if err != nil {
 		return err
 	}
-	checkouts := make([]loopruntime.SessionReadbackFileRef, 0, len(plan.Tasks))
+	checkouts := make([]loopruntime.SessionReadbackFileRef, len(plan.Tasks))
 	verify := func() error {
 		return verifyOfflineCodeBeforeReclaim(ctx, machine, plan, generation, profile, budget, storagePhase)
 	}
-	for _, task := range plan.Tasks {
-		ref, err := reclaimOfflineCodeCheckout(ctx, intent, plan.Tool, generation.Directory, task, storagePhase, verify)
+	for i, task := range plan.Tasks {
+		if task.PreviousSettlement != nil {
+			continue
+		}
+		ref, err := reclaimOfflineCodeCheckout(ctx, intent, plan.Tool, generation.Directory, task, storagePhase, func() error {
+			return verifyOfflineCodeBeforeCheckout(ctx, machine, plan, profile, budget, task)
+		})
 		if err != nil {
 			return err
 		}
-		checkouts = append(checkouts, ref)
+		checkouts[i] = ref
 	}
 	if err := verify(); err != nil {
 		return err
@@ -222,6 +227,9 @@ func settleOfflineCodeHost(ctx context.Context, machine string, plan offlineCode
 	}
 
 	for i, task := range plan.Tasks {
+		if task.PreviousSettlement != nil {
+			continue
+		}
 		proof, err := offlineCodeWorkerProof(plan, intent, checkouts[i], releaseDir, task, true)
 		if err != nil {
 			return err

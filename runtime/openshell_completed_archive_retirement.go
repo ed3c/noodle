@@ -328,19 +328,7 @@ func verifyColdStoppedSet(storage openShellVMStorage, records []OpenShellCustody
 			return fmt.Errorf("original stopped sandbox storage is missing: %s", id)
 		}
 		present[id] = true
-		marker := filepath.Join(root, id, "stopped")
-		before, err := ReadSessionReadbackFile(marker, nil)
-		if err != nil {
-			return err
-		}
-		if before.Path != marker {
-			return fmt.Errorf("original persisted VM stop marker path differs: %s", id)
-		}
-		raw, err := os.ReadFile(marker)
-		if err != nil || string(raw) != "stopped\n" {
-			return errors.Join(fmt.Errorf("original persisted VM stop marker differs"), err)
-		}
-		if err = VerifySessionReadbackFiles(map[string]SessionReadbackFileRef{"stopped_vm": before}); err != nil {
+		if err := verifyPersistedVMStop(root, id); err != nil {
 			return err
 		}
 	}
@@ -357,4 +345,20 @@ func verifyColdStoppedSet(storage openShellVMStorage, records []OpenShellCustody
 		}
 	}
 	return nil
+}
+
+func verifyPersistedVMStop(root, id string) error {
+	marker := filepath.Join(root, id, "stopped")
+	before, err := ReadSessionReadbackFile(marker, nil)
+	if err != nil {
+		return err
+	}
+	if before.Path != marker {
+		return fmt.Errorf("original persisted VM stop marker path differs: %s", id)
+	}
+	raw, err := os.ReadFile(marker)
+	if err != nil || string(raw) != "stopped\n" {
+		return errors.Join(fmt.Errorf("original persisted VM stop marker differs"), err)
+	}
+	return VerifySessionReadbackFiles(map[string]SessionReadbackFileRef{"stopped_vm": before})
 }

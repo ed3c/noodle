@@ -27,11 +27,12 @@ import (
 )
 
 type offlineCodeTask struct {
-	Lease     admission.MachineSessionLease
-	Control   worktree.TaskControl
-	Session   loopruntime.ColdCompletedSession
-	SavedHead string
-	Sources   map[string]loopruntime.SessionReadbackFileRef
+	Lease              admission.MachineSessionLease
+	Control            worktree.TaskControl
+	Session            loopruntime.ColdCompletedSession
+	SavedHead          string
+	Sources            map[string]loopruntime.SessionReadbackFileRef
+	PreviousSettlement *admission.MachineReclamation `json:",omitempty"`
 }
 
 type offlineCodePlan struct {
@@ -123,7 +124,11 @@ func readOfflineCodePlan(ctx context.Context, selected goalHostSelection, genera
 			return plan, errors.New("original offline Host context is duplicated")
 		}
 		contexts = append(contexts, task.Lease.ContextID)
-		expectedLeases = append(expectedLeases, task.Lease.ID)
+		if task.PreviousSettlement == nil {
+			expectedLeases = append(expectedLeases, task.Lease.ID)
+		} else if err := loopruntime.VerifyOfflineArchivedCheckoutCustody(custody, task.Session, task.PreviousSettlement.NativeDeletionOutcome); err != nil {
+			return plan, err
+		}
 		sessions = append(sessions, task.Session)
 		plan.Tasks = append(plan.Tasks, task)
 	}
@@ -181,10 +186,21 @@ func readOfflineCodeTask(ctx context.Context, machine string, selected goalHostS
 	}
 	machineOwner := hostMachineGenerationOwner(selected.Root, generation.ID)
 	rows, err := admission.ReadMachineSessionLeases(machine, machineOwner, current.ContextID, current.ProjectDir)
-	if err != nil || len(rows) != 1 || rows[0].Binding == nil {
+	if err != nil || len(rows) > 1 || len(rows) == 1 && rows[0].Binding == nil {
 		return task, errors.Join(errors.New("original offline worker lease is missing or ambiguous"), err)
 	}
-	task.Lease = rows[0]
+	if len(rows) == 0 {
+		if owner.State != "terminal" {
+			return task, errors.New("original offline worker lease is missing")
+		}
+		lease, proof, err := admission.ReadOfflineArchivedCheckout(machine, selected.Root, machineOwner, current.ContextID, current.ProjectDir, task.Control.Preparation)
+		if err != nil {
+			return task, err
+		}
+		task.Lease, task.PreviousSettlement = lease, &proof
+	} else {
+		task.Lease = rows[0]
+	}
 	binding := *task.Lease.Binding
 	prepared, err := admission.ReadMachinePreparations(machine, task.Control.Preparation)
 	preparation := prepared[task.Control.Preparation]
@@ -223,6 +239,9 @@ func readOfflineCodeTask(ctx context.Context, machine string, selected goalHostS
 		return task, errors.Join(errors.New("original offline stopped worker receipt differs"), err)
 	}
 	task.Session = session
+	if proof := task.PreviousSettlement; proof != nil && (proof.NativeAttemptID != session.NativeAttemptID || proof.SandboxID != session.SandboxID) {
+		return task, errors.New("original prior machine settlement names another VM or attempt")
+	}
 	branch := "refs/heads/" + attempt.WorktreeName
 	raw, err := codeOnlyGit(ctx, task.Control.Repository, "rev-parse", "--verify", "--end-of-options", branch+"^{commit}")
 	task.SavedHead = strings.TrimSpace(string(raw))
@@ -237,6 +256,9 @@ func readOfflineCodeTask(ctx context.Context, machine string, selected goalHostS
 		return task, err
 	}
 	if checkout {
+		if task.PreviousSettlement != nil {
+			return task, errors.New("original previously archived worktree unexpectedly exists")
+		}
 		if err := preflightCodeOnlyWorktrunk(ctx, tool, preparation.Source, task.Control.Repository); err != nil {
 			return task, err
 		}

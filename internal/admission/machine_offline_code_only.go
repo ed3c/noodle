@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // OfflineCodeOnlySettlementReceipt is the original Host owner's durable
@@ -79,6 +81,47 @@ func ReadOfflineCodeOnlyResidentClosure(directory, owner string, original Prepar
 		return false, err
 	}
 	return true, verifyMachineSettlementFiles(lease.PreparationClosed)
+}
+
+// ReadOfflineArchivedCheckout verifies the original archive settlement for one
+// exact preparation. Its caller must additionally verify the same sandbox's
+// retirement in current native custody and read back physical absence. Other
+// sessions may have appended records since this row saved the custody hash.
+func ReadOfflineArchivedCheckout(directory, root, owner, contextID, project string, ref PreparationRef) (MachineSessionLease, MachineReclamation, error) {
+	var lease MachineSessionLease
+	var proof MachineReclamation
+	state, err := readArchivedMachineJournal(directory)
+	if err != nil {
+		return lease, proof, err
+	}
+	row, exists := state.Leases[ref.ID]
+	if !exists || row.Preparation == nil || row.Preparation.SHA256 != ref.SHA256 ||
+		row.Preparation.Source.Bindings["host_root"] != root || row.Preparation.Source.Bindings["control_root"] != project ||
+		row.Owner != owner || row.ContextID != contextID || !row.EffectsPossible || !row.PreparationPromoted ||
+		row.Binding == nil || row.Binding.ContextID != contextID || row.Binding.ProjectDir != project || row.Settlement == nil {
+		return lease, proof, errors.New("original offline archived preparation or machine settlement differs")
+	}
+	if err := errors.Join(validateMachinePreparation(row), validateMachineLeaseSettlement(row)); err != nil {
+		return lease, proof, err
+	}
+	proof = *row.Settlement
+	operation, ok := strings.CutPrefix(proof.CheckoutOperation, "completed-checkout/")
+	operationHash, hashErr := hex.DecodeString(operation)
+	custody := proof.Sources["native_custody"]
+	custodyHash, custodyErr := hex.DecodeString(custody.SHA256)
+	if !ok || hashErr != nil || len(operationHash) != sha256.Size || proof.Binding.Runtime != "openshell" ||
+		(proof.NativeDeletionOutcome != "DELETION_OUTCOME_COMPLETED" && proof.NativeDeletionOutcome != "DELETION_OUTCOME_ACCEPTED") ||
+		len(proof.Sources) != 5 || custody.Path != filepath.Join(root, "openshell", "custody", "owner.json") ||
+		custodyErr != nil || len(custodyHash) != sha256.Size {
+		return lease, proof, errors.New("original offline archived checkout retirement evidence differs")
+	}
+	immutable := maps.Clone(proof.Sources)
+	delete(immutable, "native_custody")
+	if err := verifyMachineSettlementFiles(immutable); err != nil {
+		return lease, proof, err
+	}
+	binding := *row.Binding
+	return MachineSessionLease{ContextID: row.ContextID, ID: ref.ID, Owner: row.Owner, Source: row.Source, Binding: &binding, State: "settled"}, proof, nil
 }
 
 func verifyOfflineCodeOnlySettlementReceipt(original MachineSessionLease, proof MachineReclamation) error {
