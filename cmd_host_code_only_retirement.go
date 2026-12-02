@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,10 +14,12 @@ import (
 	"strings"
 
 	"github.com/poteto/noodle/internal/admission"
+	"github.com/poteto/noodle/internal/execution"
 	"github.com/poteto/noodle/internal/lockfile"
 	"github.com/poteto/noodle/internal/state"
 	loopruntime "github.com/poteto/noodle/runtime"
 	"github.com/poteto/noodle/worktree"
+	"github.com/poteto/noodle/worktree/archive"
 )
 
 var codeOnlyCommit = regexp.MustCompile(`^[a-f0-9]{40}$`)
@@ -53,7 +56,7 @@ func (d codeOnlyDispatch) unstarted(b admission.MachineSessionBinding, head stri
 // Retiring an abandoned, never-created Worker uses the code already on its own
 // branch. The original task outcome remains failed/cancelled. This route needs
 // neither an active Host nor an accepted product review.
-func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, executable string, apply bool) (map[string]any, error) {
+func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, executable string, tool *archive.FileRef, apply bool) (map[string]any, error) {
 	result := map[string]any{"schema": 1, "owner": "noodle.swap-manager", "status": "refused"}
 	if !validPoolID(instance) {
 		return result, errors.New("code-only retirement requires an exact original Host instance")
@@ -153,12 +156,6 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 		binding.ProjectDir != current.ProjectDir || !strings.HasPrefix(binding.ProjectDir, filepath.Join(host, "controls")+string(os.PathSeparator)) {
 		return result, errors.New("original code-only Worker binding is missing or foreign")
 	}
-	checkout := filepath.Join(binding.ProjectDir, ".worktrees", filepath.Base(binding.WorktreePath))
-	for _, path := range []string{binding.WorktreePath, checkout} {
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
-			return result, errors.New("original Worker checkout still exists or its removal is unknown")
-		}
-	}
 	var control worktree.TaskControl
 	controlRef, err := loopruntime.ReadSessionReadbackFile(filepath.Join(filepath.Dir(binding.ProjectDir), "control.json"), &control)
 	if err != nil {
@@ -174,12 +171,14 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 	if !codeOnlyControlMatches(control, binding, preparation, machineOwner, host, goal, generation) {
 		return result, errors.New("original code-only task preparation or control repository differs")
 	}
-	if err := loopruntime.VerifySessionReadbackFiles(map[string]loopruntime.SessionReadbackFileRef{
-		"task": {Path: control.Task.Path, SHA256: control.Task.SHA256},
-	}); err != nil {
+	controlSources := map[string]loopruntime.SessionReadbackFileRef{
+		"control": controlRef,
+		"task":    {Path: control.Task.Path, SHA256: control.Task.SHA256},
+	}
+	if err := loopruntime.VerifySessionReadbackFiles(controlSources); err != nil {
 		return result, err
 	}
-	sources, err := codeOnlyBranchWitness(ctx, binding, control)
+	sources, head, err := codeOnlyBranchWitness(ctx, binding, control)
 	if err != nil {
 		return result, err
 	}
@@ -188,6 +187,14 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 		return result, errors.New("original returned code-only Worker evidence changed")
 	}
 	result["code_only_sources"] = sources
+	checkout, err := readCodeOnlyCheckout(ctx, binding, control, head)
+	if err != nil {
+		return result, err
+	}
+	result["code_only_checkout_present"] = checkout
+	if checkout && len(leases) == 0 {
+		return result, errors.New("original checkout reappeared after returning the Worker allocation")
+	}
 	present, err := reclaimCompletedHostRuntime(host, instance, false)
 	if err != nil {
 		return result, err
@@ -198,20 +205,87 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 		if err != nil {
 			return result, err
 		}
-		if observed[preparation].Closed && len(leases) == 0 && fenced {
+		if !checkout && observed[preparation].Closed && len(leases) == 0 && fenced {
 			result["status"], result["runtime_disk_bytes"], result["resident_lease_returned"] = "code_only_runtime_retired", 0, true
 			result["worker_lease_returned"] = len(leases) == 0
 			return result, nil
+		}
+	}
+	argv := []string{executable, "host", "retire-completed", "--goal-file", goal.Path, "--expected-host-instance", instance, "--code-only"}
+	if tool != nil {
+		argv = append(argv, "--worktrunk", tool.Path, "--worktrunk-sha256", tool.SHA256)
+	}
+	if checkout {
+		if tool == nil {
+			result["status"] = "needs_worktrunk"
+			if apply {
+				return result, errors.New("original checkout removal needs an exact Worktrunk FileRef")
+			}
+			return result, nil
+		}
+		if err := preflightCodeOnlyWorktrunk(ctx, *tool, preparation.Source, control.Repository); err != nil {
+			return result, err
 		}
 	}
 	if !apply {
 		result["status"] = "eligible"
 		result["code_only_worker_lease_held"], result["runtime_storage_present"] = len(leases) != 0, present
 		result["next"] = map[string]any{"owner": "noodle.swap-manager", "operation": "code_only_host_retirement",
-			"argv": []string{executable, "host", "retire-completed", "--goal-file", goal.Path, "--expected-host-instance", instance, "--code-only", "--apply"}}
+			"argv": append(argv, "--apply")}
 		return result, nil
 	}
 	result["status"] = "unknown"
+	result["next"] = map[string]any{"owner": "noodle.swap-manager", "operation": "code_only_host_retirement_readback", "argv": argv}
+
+	verifyEvidence := func(wantCheckout bool) error {
+		absent, err := generation.Process.GroupAbsent()
+		if err != nil || !absent {
+			return errors.Join(errors.New("original code-only process group is running or unknown"), err)
+		}
+		if err := loopruntime.VerifySessionReadbackFiles(controlSources); err != nil {
+			return err
+		}
+		if freshExit, err := readResidentExitWitness(host, generation); err != nil || freshExit != exit {
+			return errors.Join(errors.New("original code-only resident exit proof changed"), err)
+		}
+		fresh, committed, err := codeOnlyBranchWitness(ctx, binding, control)
+		if err != nil {
+			return err
+		}
+		fresh["resident_exit"] = sources["resident_exit"]
+		if head != committed || !reflect.DeepEqual(fresh, sources) {
+			return errors.New("original code-only sources changed")
+		}
+		actual, err := readCodeOnlyCheckout(ctx, binding, control, committed)
+		if err != nil || actual != wantCheckout {
+			return errors.Join(errors.New("original code-only checkout readback differs"), err)
+		}
+		return nil
+	}
+	if checkout {
+		e, err := execution.New(control.Repository, retirementGitEnvironment())
+		if err != nil {
+			return result, err
+		}
+		app, err := worktree.NewAppWithExecution(e)
+		if err != nil || app.Root != control.Repository {
+			return result, errors.Join(errors.New("original checkout repository changed"), err)
+		}
+		guard, err := app.AcquireCheckoutUse(ctx, binding.WorktreePath)
+		if err != nil {
+			return result, err
+		}
+		defer guard.Close()
+		if err := verifyEvidence(true); err != nil {
+			return result, err
+		}
+		removeErr := worktree.RemoveWithWorktrunk(ctx, tool.Path, control.Repository, binding.WorktreePath, os.Environ())
+		if err := verifyEvidence(false); err != nil {
+			return result, errors.Join(errors.New("original Worktrunk removal readback unresolved"), removeErr, err)
+		}
+		result["code_only_checkout_present"] = false
+		result["effects"] = []string{"code_only_checkout_removal"}
+	}
 
 	if err = returnHostResidentResources(host, generation); err != nil {
 		return result, err
@@ -228,26 +302,7 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 		if err := budget.BindSharedQuota(filepath.Join(host, "quota"), instance); err != nil {
 			return result, err
 		}
-		if err := budget.ReturnUncreatedWorker(lease, sources, func() error {
-			absent, err := generation.Process.GroupAbsent()
-			if err != nil || !absent {
-				return errors.Join(errors.New("original code-only process group is running or unknown"), err)
-			}
-			if err := loopruntime.VerifySessionReadbackFiles(map[string]loopruntime.SessionReadbackFileRef{
-				"control": controlRef, "task": {Path: control.Task.Path, SHA256: control.Task.SHA256},
-			}); err != nil {
-				return err
-			}
-			fresh, err := codeOnlyBranchWitness(ctx, *lease.Binding, control)
-			if err != nil {
-				return err
-			}
-			fresh["resident_exit"] = sources["resident_exit"]
-			if !reflect.DeepEqual(fresh, sources) {
-				return errors.New("original code-only sources changed before returning the worker")
-			}
-			return nil
-		}); err != nil {
+		if err := budget.ReturnUncreatedWorker(lease, sources, func() error { return verifyEvidence(false) }); err != nil {
 			return result, err
 		}
 	}
@@ -278,7 +333,8 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 	}
 	result["status"], result["runtime_disk_bytes"], result["resident_lease_returned"] = "code_only_runtime_retired", 0, true
 	result["worker_lease_returned"] = true
-	result["effects"] = []string{"code_only_runtime_retirement"}
+	result["effects"] = append(result["effects"].([]string), "code_only_runtime_retirement")
+	delete(result, "next")
 	return result, nil
 }
 
@@ -301,55 +357,152 @@ func codeOnlyControlMatches(control worktree.TaskControl, binding admission.Mach
 		fields["execution_binary"] == generation.Binary+"/"+generation.SHA
 }
 
-func codeOnlyBranchWitness(ctx context.Context, b admission.MachineSessionBinding, control worktree.TaskControl) (map[string]admission.MachineSettlementFile, error) {
+func codeOnlyBranchWitness(ctx context.Context, b admission.MachineSessionBinding, control worktree.TaskControl) (map[string]admission.MachineSettlementFile, string, error) {
 	runtimeDir := filepath.Join(b.ProjectDir, ".noodle")
 	var snapshot struct {
 		State state.State `json:"state"`
 	}
 	snapshotRef, err := loopruntime.ReadSessionReadbackFile(filepath.Join(runtimeDir, "state.snapshot.json"), &snapshot)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	order := snapshot.State.Orders[b.OrderID]
 	if order.OrderID != b.OrderID || b.StageIndex < 0 || b.StageIndex >= len(order.Stages) {
-		return nil, errors.New("original code-only order or stage differs")
+		return nil, "", errors.New("original code-only order or stage differs")
 	}
 	stage := order.Stages[b.StageIndex]
 	if stage.StageIndex != b.StageIndex || stage.Runtime != b.Runtime || stage.Merge != nil ||
-		b.RetryCount < 0 || b.RetryCount >= len(stage.Attempts) {
-		return nil, errors.New("original code-only stage or attempt differs")
+		b.RetryCount < 0 || b.RetryCount != len(stage.Attempts)-1 {
+		return nil, "", errors.New("original code-only stage or current attempt differs")
 	}
 	attempt := stage.Attempts[b.RetryCount]
 	if attempt.AttemptID != b.AttemptID || attempt.SessionID != b.SessionID ||
 		attempt.WorktreeName != filepath.Base(b.WorktreePath) ||
 		(attempt.Status != state.AttemptFailed && attempt.Status != state.AttemptCancelled) {
-		return nil, errors.New("original code-only attempt does not have a terminal non-delivery")
+		return nil, "", errors.New("original code-only attempt does not have a terminal non-delivery")
 	}
 	var dispatch codeOnlyDispatch
 	ref, err := loopruntime.ReadSessionReadbackFile(filepath.Join(runtimeDir, "sessions", b.SessionID, "openshell-dispatch.json"), &dispatch)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	branch := "refs/heads/" + attempt.WorktreeName
-	command := exec.CommandContext(ctx, "git", "-C", control.Repository, "rev-parse", "--verify", "--end-of-options", branch+"^{commit}")
-	command.Env = retirementGitEnvironment()
-	raw, err := command.Output()
-	if err != nil || !dispatch.unstarted(b, strings.TrimSpace(string(raw))) {
-		return nil, errors.Join(errors.New("original code-only branch or pre-creation outcome is unavailable"), err)
-	}
-	list := exec.CommandContext(ctx, "git", "-C", control.Repository, "worktree", "list", "--porcelain", "-z")
-	list.Env = retirementGitEnvironment()
-	listing, err := list.Output()
-	if err != nil || !strings.HasPrefix(string(listing), "worktree ") {
-		return nil, errors.Join(errors.New("original code-only worktree registration unavailable"), err)
-	}
-	entries := strings.Split(string(listing), "\x00")
-	if slices.Contains(entries, "worktree "+b.WorktreePath) || slices.Contains(entries, "worktree "+dispatch.Target) ||
-		slices.Contains(entries, "branch "+branch) {
-		return nil, errors.New("original code-only Worker checkout is still registered")
+	raw, err := codeOnlyGit(ctx, control.Repository, "rev-parse", "--verify", "--end-of-options", branch+"^{commit}")
+	head := strings.TrimSpace(string(raw))
+	if err != nil || !dispatch.unstarted(b, head) {
+		return nil, "", errors.Join(errors.New("original code-only branch or pre-creation outcome is unavailable"), err)
 	}
 	return map[string]admission.MachineSettlementFile{
 		"unstarted_dispatch": {Path: ref.Path, SHA256: ref.SHA256},
 		"canonical_snapshot": {Path: snapshotRef.Path, SHA256: snapshotRef.SHA256},
-	}, nil
+	}, head, nil
+}
+
+func readCodeOnlyCheckout(ctx context.Context, b admission.MachineSessionBinding, control worktree.TaskControl, head string) (bool, error) {
+	path, name := b.WorktreePath, filepath.Base(b.WorktreePath)
+	logical := filepath.Join(b.ProjectDir, ".worktrees", name)
+	branch := "refs/heads/" + name
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == control.Repository ||
+		path == control.ControlRoot || name == control.Branch {
+		return false, errors.New("original Worker checkout is not a separate worktree")
+	}
+	info, statErr := os.Lstat(path)
+	present := statErr == nil
+	if !present && !os.IsNotExist(statErr) {
+		return false, fmt.Errorf("original Worker checkout readback: %w", statErr)
+	}
+	if present {
+		canonical, err := filepath.EvalSymlinks(path)
+		if err != nil || !info.IsDir() || canonical != path {
+			return false, errors.Join(errors.New("original physical Worker checkout differs"), err)
+		}
+		alias, err := filepath.EvalSymlinks(logical)
+		if err != nil || alias != path {
+			return false, errors.Join(errors.New("original logical Worker checkout differs"), err)
+		}
+	} else if _, err := os.Lstat(logical); !os.IsNotExist(err) {
+		return false, errors.New("original logical Worker checkout still exists or is unknown")
+	}
+	listing, err := codeOnlyGit(ctx, control.Repository, "worktree", "list", "--porcelain", "-z")
+	if err != nil || !strings.HasPrefix(string(listing), "worktree ") {
+		return false, errors.Join(errors.New("original code-only worktree registration unavailable"), err)
+	}
+	matches := 0
+	for _, row := range strings.Split(string(listing), "\x00\x00") {
+		fields := strings.Split(row, "\x00")
+		hasPhysical := slices.Contains(fields, "worktree "+path)
+		hasPath := hasPhysical || slices.Contains(fields, "worktree "+logical)
+		hasBranch := slices.Contains(fields, "branch "+branch)
+		if !hasPath && !hasBranch {
+			continue
+		}
+		if !present || !hasPhysical || !hasBranch || !slices.Contains(fields, "HEAD "+head) ||
+			slices.ContainsFunc(fields, func(field string) bool {
+				return field == "locked" || strings.HasPrefix(field, "locked ") ||
+					field == "prunable" || strings.HasPrefix(field, "prunable ")
+			}) {
+			return false, errors.New("original code-only Worker worktree registration changed or is protected")
+		}
+		matches++
+	}
+	if !present {
+		return false, nil
+	}
+	if matches != 1 {
+		return false, errors.New("original Worker checkout does not have exactly one Git registration")
+	}
+	admin, err := codeOnlyGit(ctx, path, "rev-parse", "--absolute-git-dir")
+	adminDir := strings.TrimSpace(string(admin))
+	if err != nil || !filepath.IsAbs(adminDir) {
+		return false, errors.Join(errors.New("original Worker Git metadata is unavailable"), err)
+	}
+	for _, marker := range []string{
+		"index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START",
+	} {
+		if _, err := os.Lstat(filepath.Join(adminDir, marker)); !os.IsNotExist(err) {
+			return false, fmt.Errorf("original Worker checkout has pending or unknown Git state: %s", marker)
+		}
+	}
+	index, err := codeOnlyGit(ctx, path, "ls-files", "-v", "-z")
+	if err != nil {
+		return false, errors.Join(errors.New("original Worker index readback is unavailable"), err)
+	}
+	for row := range strings.SplitSeq(string(index), "\x00") {
+		if len(row) != 0 && (row[0] == 'S' || 'a' <= row[0] && row[0] <= 'z') {
+			return false, errors.New("original Worker checkout index may hide working files")
+		}
+	}
+	status, err := codeOnlyGit(ctx, path, "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none")
+	if err != nil || len(status) != 0 {
+		return false, errors.Join(errors.New("original Worker checkout has uncommitted files or Git status is unavailable"), err)
+	}
+	return true, nil
+}
+
+func codeOnlyGit(ctx context.Context, repository string, args ...string) ([]byte, error) {
+	command := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks", "-c", "core.fsmonitor=false", "-C", repository}, args...)...)
+	command.Env = retirementGitEnvironment()
+	return command.Output()
+}
+
+func preflightCodeOnlyWorktrunk(ctx context.Context, tool archive.FileRef, source admission.PreparationSource, repository string) error {
+	var roots []string
+	if err := json.Unmarshal([]byte(source.Bindings["planned_roots"]), &roots); err != nil {
+		return fmt.Errorf("original checkout archive roots are unavailable: %w", err)
+	}
+	policy, err := exitedArchivePolicyWithWorktrunk(source.Bindings, roots, &tool)
+	if err != nil {
+		return err
+	}
+	config, err := archive.LoadConfig(policy.Path)
+	if err != nil {
+		return err
+	}
+	if config.Worktrunk == nil {
+		return worktree.PreflightLegacyWorktrunkRemoval(ctx, tool, repository, os.Environ())
+	}
+	if *config.Worktrunk != tool {
+		return errors.New("Worktrunk differs from the original checkout archive pin")
+	}
+	return worktree.PreflightWorktrunkRemoval(ctx, tool, repository, os.Environ())
 }

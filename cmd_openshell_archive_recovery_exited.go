@@ -150,6 +150,10 @@ func verifyExitedArchiveWorktrunk(ctx context.Context, policy archive.FileRef, l
 }
 
 func exitedArchivePolicy(binding map[string]string, roots []string) (archive.FileRef, error) {
+	return exitedArchivePolicyWithWorktrunk(binding, roots, nil)
+}
+
+func exitedArchivePolicyWithWorktrunk(binding map[string]string, roots []string, tool *archive.FileRef) (archive.FileRef, error) {
 	original := binding["archive"]
 	digest, nativeDefault := strings.CutPrefix(original, "native-default/")
 	var policy loopruntime.SessionReadbackFileRef
@@ -161,8 +165,8 @@ func exitedArchivePolicy(binding map[string]string, roots []string) (archive.Fil
 			return archive.FileRef{}, fmt.Errorf("exited archive recovery native-default archive roots are unavailable")
 		}
 		base := filepath.Join(roots[3], ".worktrees")
-		path := filepath.Join(roots[8], hostDigest([]byte(base))+".json")
-		policy, err = loopruntime.ReadSessionReadbackFile(path, nil)
+		key := hostDigest([]byte(base))
+		policy, err = exitedNativeArchivePolicy(roots[8], key, digest, tool)
 	} else {
 		policy, err = archivePreparationFile(original)
 	}
@@ -177,18 +181,40 @@ func exitedArchivePolicy(binding map[string]string, roots []string) (archive.Fil
 	if err != nil {
 		return archive.FileRef{}, err
 	}
-	if nativeDefault {
-		frozen := hostArchivePlan{Config: selected, Path: policy.Path}
-		raw, err := json.Marshal(frozen)
-		if err != nil || hostDigest(raw) != digest {
-			return archive.FileRef{}, fmt.Errorf("exited archive recovery native-default archive plan differs from original preparation")
-		}
-	}
 	actual, err := filepath.EvalSymlinks(selected.Codec)
 	if err != nil || actual != codec.Path {
 		return archive.FileRef{}, fmt.Errorf("exited archive recovery original archive codec differs")
 	}
 	return archive.FileRef(policy), nil
+}
+
+func exitedNativeArchivePolicy(directory, key, digest string, tool *archive.FileRef) (loopruntime.SessionReadbackFileRef, error) {
+	candidates := []string{key}
+	if tool != nil {
+		candidates = append(candidates, key+"-"+hostDigest([]byte(tool.Path+"\x00"+tool.SHA256)))
+	}
+	var errs []error
+	for _, candidate := range candidates {
+		path := filepath.Join(directory, candidate+".json")
+		ref, err := loopruntime.ReadSessionReadbackFile(path, nil)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		config, err := archive.LoadConfig(ref.Path)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		frozen := hostArchivePlan{Config: config, Path: ref.Path}
+		raw, err := json.Marshal(frozen)
+		if err != nil || hostDigest(raw) != digest {
+			errs = append(errs, errors.Join(fmt.Errorf("exited archive recovery native-default archive plan differs from original preparation"), err))
+			continue
+		}
+		return ref, nil
+	}
+	return loopruntime.SessionReadbackFileRef{}, errors.Join(errs...)
 }
 
 func archivePreparationFile(value string) (loopruntime.SessionReadbackFileRef, error) {
