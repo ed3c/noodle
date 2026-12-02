@@ -105,6 +105,62 @@ func verifyOfflineCodeVM(plan offlineCodePlan, profile loopruntime.OpenShellProf
 	return loopruntime.VerifyOfflineCodeOnlySessions(profile, custody, sessions)
 }
 
+func bindOfflineCodeWorkerSources(ctx context.Context, machine string, plan offlineCodePlan, generation hostGeneration, profile loopruntime.OpenShellProfile, budget *admission.Budget) error {
+	if err := loopruntime.VerifyOpenShellProfileSource(profile, plan.Profile); err != nil {
+		return err
+	}
+	refs := make([]admission.PreparationRef, 0, len(plan.Tasks))
+	for _, task := range plan.Tasks {
+		refs = append(refs, task.Control.Preparation)
+	}
+	preparations, err := admission.ReadMachinePreparations(machine, refs...)
+	if err != nil {
+		return err
+	}
+	for _, task := range plan.Tasks {
+		preparation := preparations[task.Control.Preparation]
+		if task.Lease.Binding == nil || !codeOnlyControlMatches(task.Control, *task.Lease.Binding, preparation,
+			hostMachineGenerationOwner(plan.Root, plan.Instance), plan.Root, plan.Goal, generation) {
+			return errors.New("original offline worker resource preparation differs")
+		}
+		roots, err := offlineCodeWorkerResourceRoots(ctx, plan.Root, profile, task, preparation)
+		if err != nil {
+			return err
+		}
+		budget.BindResourceSource(task.Lease.ContextID, "openshell", func(runtime string) (admission.ResourceClaim, error) {
+			if runtime != "openshell" {
+				return admission.ResourceClaim{}, errors.New("original offline worker resource runtime differs")
+			}
+			return loopruntime.OpenShellPreparedWorkerResourceClaim(profile, roots...)
+		})
+	}
+	return nil
+}
+
+func offlineCodeWorkerResourceRoots(ctx context.Context, hostRoot string, profile loopruntime.OpenShellProfile, task offlineCodeTask, preparation admission.PreparationObservation) ([]string, error) {
+	bindings := preparation.Source.Bindings
+	var roots []string
+	if bindings["profile"] != profile.SourceSHA256 ||
+		json.Unmarshal([]byte(bindings["planned_roots"]), &roots) != nil || len(roots) < 5 ||
+		roots[0] != hostRoot || roots[1] != task.Control.ControlRoot {
+		return nil, errors.New("original offline worker profile or resource roots differ")
+	}
+	for _, root := range roots {
+		if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+			return nil, errors.New("original offline worker resource path is not absolute and clean")
+		}
+	}
+	common, err := codeOnlyGit(ctx, task.Control.Repository, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil || strings.TrimSpace(string(common)) != roots[2] {
+		return nil, errors.Join(errors.New("original offline worker repository resource root differs"), err)
+	}
+	runtimeDir, err := filepath.EvalSymlinks(filepath.Join(task.Control.ControlRoot, ".noodle"))
+	if err != nil || runtimeDir != filepath.Join(roots[3], ".noodle") {
+		return nil, errors.Join(errors.New("original offline worker storage resource root differs"), err)
+	}
+	return roots, nil
+}
+
 func verifyOfflineCodeLeasesAndBranches(ctx context.Context, machine string, plan offlineCodePlan, generation hostGeneration, budget *admission.Budget, storagePhase offlineCodeStoragePhase) error {
 	preparations, err := admission.ReadMachinePreparations(machine, plan.Preparation)
 	resident := preparations[plan.Preparation]

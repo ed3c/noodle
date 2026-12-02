@@ -115,6 +115,9 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 	if err != nil {
 		return result, err
 	}
+	if err := bindOfflineCodeWorkerSources(ctx, machine, plan, generation, profile, budget); err != nil {
+		return result, err
+	}
 	if err := verifyOfflineCodeBeforeReclaim(ctx, machine, plan, generation, profile, budget, storagePhase); err != nil {
 		return result, err
 	}
