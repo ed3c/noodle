@@ -153,6 +153,7 @@ func credentialSourceKeys(profile *pb.ProviderProfile, provider *dm.Provider, re
 	selection := &OpenShellCredentialSourceRead{Owners: make(map[string]pb.ProviderCredentialRefreshStrategy)}
 	for _, credential := range profile.GetCredentials() {
 		supplied := false
+		needsAuthorization := false
 		for _, key := range credential.GetEnvVars() {
 			_, stored := provider.GetCredentials()[key]
 			valid := stored
@@ -168,6 +169,8 @@ func credentialSourceKeys(profile *pb.ProviderProfile, provider *dm.Provider, re
 				}
 			}
 			if !valid && !credentialSourceOwnerCanRefresh(owner, now) {
+				needsAuthorization = needsAuthorization || owner.GetStatus() == "reauthorization_required" &&
+					owner.GetRecoveryAction() == pb.ProviderCredentialRefreshRecoveryAction_PROVIDER_CREDENTIAL_REFRESH_RECOVERY_ACTION_REAUTHORIZE
 				continue
 			}
 			selection.Keys = append(selection.Keys, key)
@@ -177,6 +180,9 @@ func credentialSourceKeys(profile *pb.ProviderProfile, provider *dm.Provider, re
 			}
 		}
 		if credential.GetRequired() && !supplied {
+			if needsAuthorization {
+				return nil, nil, &openShellCredentialWaiting{message: "openshell credential source requires provider reauthorization", reason: credentialReauthorize}
+			}
 			return nil, nil, credentialWaiting("openshell credential source required alias group unavailable")
 		}
 	}

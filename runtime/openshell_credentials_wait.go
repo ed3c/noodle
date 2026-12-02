@@ -34,6 +34,7 @@ func (s *openShellSession) waitCredentials(ctx context.Context, providers []stri
 			s.mu.Lock()
 			if s.receipt.Phase == "credential_waiting" {
 				s.receipt.Error = ""
+				s.receipt.CredentialWaitReason = ""
 			}
 			persistErr := s.persistLocked()
 			s.mu.Unlock()
@@ -52,6 +53,7 @@ func (s *openShellSession) waitCredentials(ctx context.Context, providers []stri
 		}
 		s.mu.Lock()
 		s.receipt.Phase, s.receipt.Error, s.receipt.CredentialWaitError = "credential_waiting", err.Error(), err.Error()
+		s.receipt.CredentialWaitReason = waiting.reason
 		persistErr := s.persistLocked()
 		s.mu.Unlock()
 		if persistErr != nil {

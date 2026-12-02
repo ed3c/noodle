@@ -149,8 +149,9 @@ func (r *OpenShellRuntime) Dispatch(ctx context.Context, req DispatchRequest) (S
 }
 
 type openShellDispatchReceipt struct {
-	CredentialWaitError                                            string `json:",omitempty"`
-	PublicationScratchError                                        string `json:",omitempty"`
+	CredentialWaitError                                            string               `json:",omitempty"`
+	CredentialWaitReason                                           credentialWaitReason `json:",omitempty"`
+	PublicationScratchError                                        string               `json:",omitempty"`
 	ProfileSHA256                                                  string
 	CandidateHead                                                  string
 	ProgressHead                                                   string
@@ -241,6 +242,7 @@ func (s *openShellSession) persistLocked() error {
 func (s *openShellSession) fail(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.receipt.CredentialWaitReason = ""
 	if s.receipt.Error == "" {
 		s.receipt.Error = err.Error()
 	} else {
@@ -295,9 +297,7 @@ func (s *openShellSession) run(ctx context.Context, plan *dispatcher.RemoteHarne
 		s.complete()
 		return
 	}
-	op, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	custody, err := s.owner.config.Gateway.Acquire(op, s.owner.config.ContextID)
-	cancel()
+	custody, err := s.owner.config.Gateway.AcquireForDispatch(ctx, s.owner.config.ContextID)
 	if err != nil {
 		s.fail(err)
 		s.complete()
@@ -325,7 +325,7 @@ func (s *openShellSession) run(ctx context.Context, plan *dispatcher.RemoteHarne
 		s.complete()
 		return
 	}
-	op, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+	op, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	name, err := custody.Create(op, OpenShellTask{OrderID: s.receipt.OrderID, AttemptID: s.receipt.AttemptID, SessionID: s.id}, route.Spec)
 	cancel()
 	if err != nil {

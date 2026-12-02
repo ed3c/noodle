@@ -20,6 +20,8 @@ import (
 	pb "github.com/NVIDIA/OpenShell/sdk/go/proto/openshellv1"
 	"github.com/poteto/noodle/internal/admission"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // OpenShellGatewaySpec is an original owner's foreground command contract.
@@ -243,6 +245,28 @@ func (o *OpenShellGateway) Acquire(ctx context.Context, contextID string) (*Open
 	return o.custody, nil
 }
 
+// AcquireForDispatch retries only readiness of the original, proven resident.
+// It never offers another start, including after an uncertain first effect.
+func (o *OpenShellGateway) AcquireForDispatch(ctx context.Context, contextID string) (*OpenShellCustody, error) {
+	const observations = 3
+	ctx, cancel := context.WithTimeout(ctx, observations*o.spec.ReadinessTimeout)
+	defer cancel()
+	custody, err := o.Acquire(ctx, contextID)
+	for range observations - 1 {
+		var pending *openShellGatewayPending
+		if !errors.As(err, &pending) || ctx.Err() != nil {
+			break
+		}
+		custody, err = o.Readback(ctx)
+	}
+	return custody, err
+}
+
+type openShellGatewayPending struct{ cause error }
+
+func (e *openShellGatewayPending) Error() string { return e.cause.Error() }
+func (e *openShellGatewayPending) Unwrap() error { return e.cause }
+
 // Called only with owner.mu held. This retains the original once-start and
 // child-handle protocol without deciding worker or Source native readiness.
 func (o *OpenShellGateway) acquireResidentLocked(ctx context.Context, contextID string) (bool, error) {
@@ -358,6 +382,10 @@ func (o *OpenShellGateway) readback(ctx context.Context) (*OpenShellCustody, err
 	err := o.generation.Running()
 	if err == nil {
 		err = o.nativeReadiness(ctx)
+		if (errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded ||
+			status.Code(err) == codes.Unavailable) && o.generation.Running() == nil {
+			err = &openShellGatewayPending{cause: err}
+		}
 	}
 	if err == nil {
 		err = c.initialize(ctx)

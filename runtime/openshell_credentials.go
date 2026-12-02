@@ -334,7 +334,17 @@ func (o *OpenShellGateway) saveCredentialRow(row *OpenShellCredentialDelivery) e
 	return c.save()
 }
 
-type openShellCredentialWaiting struct{ message string }
+type credentialWaitReason string
+
+const (
+	credentialSourceUnavailable credentialWaitReason = "source_unavailable"
+	credentialReauthorize       credentialWaitReason = "reauthorize"
+)
+
+type openShellCredentialWaiting struct {
+	message string
+	reason  credentialWaitReason
+}
 
 func (e *openShellCredentialWaiting) Error() string { return e.message }
 
@@ -362,6 +372,9 @@ func credentialFailure(operation string, err error) error {
 	}
 	if operation == "source retrieval" && code == codes.NotFound {
 		transient = true
+	}
+	if operation == "source provider" && code == codes.Unavailable && reason == "" {
+		return &openShellCredentialWaiting{message: message, reason: credentialSourceUnavailable}
 	}
 	if transient {
 		return credentialWaiting(message)
@@ -505,12 +518,20 @@ func (o *OpenShellGateway) deliverCredentialRow(ctx context.Context, r *OpenShel
 			return credentialFailure("source refresh readback", err)
 		}
 	}
-	if err := confirmCredentialSourceProjection(original, sourceProfile, p, refreshReadback, o.credentialTime()); err != nil {
+	now := o.credentialTime()
+	selection, ownedKeys, selectErr := credentialSourceKeys(sourceProfile, p, refreshReadback, now)
+	var action *openShellCredentialWaiting
+	if errors.As(selectErr, &action) && action.reason == credentialReauthorize {
+		if r.SourceReadPending {
+			return credentialWaiting("openshell credential original source retrieval requires readback before reauthorization")
+		}
+		return selectErr
+	}
+	if err := confirmCredentialSourceProjection(original, sourceProfile, p, refreshReadback, now); err != nil {
 		return err
 	}
-	selection, ownedKeys, err := credentialSourceKeys(sourceProfile, p, refreshReadback, o.credentialTime())
-	if err != nil {
-		return err
+	if selectErr != nil {
+		return selectErr
 	}
 	keys := selection.Keys
 	if r.SourceReadPending && len(keys) > 0 {

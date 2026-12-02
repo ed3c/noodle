@@ -180,7 +180,7 @@ func (h *noodleHost) attachContinuation(ctx context.Context, req hostRequest, co
 	}
 	keepLock = true
 	if c.openShell {
-		_, err = h.openShell.Acquire(ctx, id)
+		_, err = h.openShell.AcquireForDispatch(ctx, id)
 		if err != nil {
 			if response, settled := h.finishOpenShellDeferral(c, err); settled {
 				return response
