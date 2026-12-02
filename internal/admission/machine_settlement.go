@@ -35,6 +35,9 @@ type MachineSettlementFile struct {
 // The failed-review owner retires the VM and retains the original checkout.
 const retainedFailedReviewCheckout = "retained_failed_review"
 
+// CodeOnlyCheckout settles an exact stopped local worker without accepting its task.
+const CodeOnlyCheckout = "code_only_checkout"
+
 // The original cleanup actor supplies its source-bound reclamation and runtime
 // reader result. A completed worker, removed checkout or native ACK alone cannot
 // produce this proof.
@@ -85,6 +88,14 @@ func validateMachineReclamation(proof MachineReclamation) error {
 			return errors.New("rejected review requires original OpenShell session settlement")
 		}
 		required = []string{"canonical_snapshot", "rejected_review_events", "rejected_review_release", "native_custody"}
+	} else if proof.CheckoutOperation == CodeOnlyCheckout {
+		if proof.Binding.Runtime != "openshell" {
+			return errors.New("code-only cleanup requires original OpenShell session settlement")
+		}
+		required = []string{"code_only_task", "code_only_checkout", "native_custody"}
+		if len(proof.Sources) != len(required) {
+			return errors.New("original code-only settlement source roles differ")
+		}
 	} else if proof.CheckoutOperation == retainedFailedReviewCheckout {
 		if proof.Binding.Runtime != "openshell" {
 			return errors.New("rejected review requires original OpenShell session settlement")
@@ -537,7 +548,7 @@ func (b *Budget) SettleMachineSession(original MachineSessionLease, proof Machin
 			return errors.New("original worker resource permit is still active")
 		}
 	}
-	if proof.CheckoutOperation == RetainedRejectedReviewCheckout {
+	if proof.CheckoutOperation == RetainedRejectedReviewCheckout || proof.CheckoutOperation == CodeOnlyCheckout {
 		if b.shared == nil {
 			return errors.New("original rejected review shared quota unavailable")
 		}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -8,12 +9,94 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/poteto/noodle/internal/admission"
+	"github.com/poteto/noodle/internal/lockfile"
 	loopruntime "github.com/poteto/noodle/runtime"
 	"github.com/poteto/noodle/worktree"
 	"github.com/poteto/noodle/worktree/archive"
 )
+
+func TestCodeOnlyRetirementPublishesOnlyOriginalGoalRowAfterNewDispatch(t *testing.T) {
+	root, goalPath, template, binary := goalHostFixture(t)
+	originalOperation := filepath.Join(root, "original-operation.json")
+	newOperation := filepath.Join(root, "new-operation.json")
+	newBinary := filepath.Join(root, "new-noodle")
+	for path, content := range map[string]string{
+		originalOperation: "original operation", newOperation: "next operation", newBinary: "next binary",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := &goalHostFixtureServer{}
+	first, err := ensureFixtureGoalHost(t.Context(), root, goalPath, template, binary, originalOperation, server.launch(t))
+	if err != nil || first.Status != "ready" {
+		t.Fatalf("original fixture not ready: %+v %v", first, err)
+	}
+	path := goalSelectionPath(root, first.Goal)
+	var original goalHostSelection
+	if _, err := loopruntime.ReadSessionReadbackFile(path, &original); err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep both original actor locks across the distinct operation, as during
+	// Worktrunk and runtime reclamation. The successor owns a different root.
+	for _, name := range []string{"launch.lock", "host.lock"} {
+		guard, err := lockfile.TryLock(filepath.Join(first.HostRoot, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer guard.Close()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	next, err := ensureFixtureGoalHost(ctx, root, goalPath, template, newBinary, newOperation, server.launch(t))
+	if err != nil || next.Status != "ready" || next.HostRoot == first.HostRoot || next.Noodle.Path != newBinary {
+		t.Fatalf("same Goal's new operation waited for the original actor: %+v %v", next, err)
+	}
+	read := func() []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	before := read()
+	goalGuard, err := lockfile.TryLock(path + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publishCodeOnlyGoalRetirement(path, original); err == nil {
+		t.Fatal("retirement waited on or bypassed a busy Goal publication")
+	}
+	if err = goalGuard.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wrong := original
+	wrong.Operation = &loopruntime.SessionReadbackFileRef{Path: newOperation}
+	if err := publishCodeOnlyGoalRetirement(path, wrong); err == nil || !bytes.Equal(before, read()) {
+		t.Fatalf("stale retirement changed the Goal: %v", err)
+	}
+	if err := publishCodeOnlyGoalRetirement(path, original); err != nil {
+		t.Fatal(err)
+	}
+	var got goalHostSelection
+	if err := json.Unmarshal(read(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Root != next.HostRoot || got.Noodle != next.Noodle || got.Phase != "ready" ||
+		len(got.Previous) != 1 || got.Previous[0].Root != first.HostRoot || got.Previous[0].Phase != "retired" ||
+		got.Previous[0].Noodle != first.Noodle {
+		t.Fatalf("retirement changed successor or lost predecessor: %+v", got)
+	}
+	after := read()
+	if err := publishCodeOnlyGoalRetirement(path, original); err != nil || !bytes.Equal(after, read()) {
+		t.Fatalf("completed publication did not read back idempotently: %v", err)
+	}
+}
 
 func TestCodeOnlyRetirementDiscriminatesCreationAndDeliverables(t *testing.T) {
 	binding := admission.MachineSessionBinding{

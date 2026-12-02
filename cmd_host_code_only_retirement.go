@@ -65,15 +65,7 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 	if err != nil {
 		return result, err
 	}
-	selectionPath := goalSelectionPath(library, goal)
-	if apply {
-		lock, err := lockfile.Acquire(ctx, selectionPath+".lock")
-		if err != nil {
-			return result, err
-		}
-		defer lock.Close()
-	}
-	selected, historical, err := readRetirementGoalSelection(library, goal, instance)
+	selected, _, err := readRetirementGoalSelection(library, goal, instance)
 	if err != nil || (selected.Phase != "ready" && selected.Phase != "retired") {
 		return result, errors.Join(errors.New("original code-only Goal selection unavailable"), err)
 	}
@@ -92,6 +84,11 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 			return result, err
 		}
 		defer actor.Close()
+		fresh, _, err := readRetirementGoalSelection(library, goal, instance)
+		if err != nil || !sameCodeOnlyGoalSelection(selected, fresh) {
+			return result, errors.Join(errors.New("original code-only Goal selection changed"), err)
+		}
+		selected = fresh
 	}
 	pool, err := readHostPool(host)
 	generation := pool.Generations[instance]
@@ -309,15 +306,7 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 	if leases, err := admission.ReadMachineSessionLeases(dir, machineOwner, current.ContextID, current.ProjectDir); err != nil || len(leases) != 0 {
 		return result, errors.Join(errors.New("original code-only worker capacity is still held"), err)
 	}
-	historicalRoot := ""
-	if historical {
-		historicalRoot = host
-	}
-	before, err := emptyRetirementSelectionPreimage(selectionPath, historicalRoot)
-	if err != nil {
-		return result, err
-	}
-	if err := saveEmptyRetirementGoalPhase(selectionPath, before, historicalRoot, "retired"); err != nil {
+	if err := publishCodeOnlyGoalRetirement(goalSelectionPath(library, goal), selected); err != nil {
 		return result, err
 	}
 	if err := updateHostPool(host, func(p *hostPool) error {
@@ -336,6 +325,47 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 	result["effects"] = append(result["effects"].([]string), "code_only_runtime_retirement")
 	delete(result, "next")
 	return result, nil
+}
+
+func sameCodeOnlyGoalSelection(original, fresh goalHostSelection) bool {
+	if fresh.Phase != "ready" && fresh.Phase != "retired" {
+		return false
+	}
+	// A new operation may move the original selection into history while the
+	// old root's custody remains locked.
+	original.Phase, original.Previous, fresh.Previous = fresh.Phase, nil, nil
+	return reflect.DeepEqual(original, fresh)
+}
+
+func publishCodeOnlyGoalRetirement(path string, original goalHostSelection) error {
+	// The Goal lock only serializes routing publication. Cleanup holds the
+	// original root's own locks and never waits on another operation here.
+	lock, err := lockfile.TryLock(path + ".lock")
+	if err != nil {
+		return fmt.Errorf("original code-only Goal publication needs readback: %w", err)
+	}
+	defer lock.Close()
+	var current goalHostSelection
+	if _, err := loopruntime.ReadSessionReadbackFile(path, &current); err != nil || current.Goal != original.Goal ||
+		(current.Schema != 1 && current.Schema != 2) || current.Root == "" {
+		return errors.Join(errors.New("original code-only Goal selection unavailable"), err)
+	}
+	historicalRoot := ""
+	if current.Root != original.Root {
+		historicalRoot = original.Root
+	}
+	before, err := emptyRetirementSelectionPreimage(path, historicalRoot)
+	if err != nil {
+		return err
+	}
+	var fresh goalHostSelection
+	if err := json.Unmarshal(before, &fresh); err != nil || !sameCodeOnlyGoalSelection(original, fresh) {
+		return errors.Join(errors.New("original code-only Goal selection changed"), err)
+	}
+	if fresh.Phase == "retired" {
+		return nil
+	}
+	return saveEmptyRetirementGoalPhase(path, before, historicalRoot, "retired")
 }
 
 func validCodeOnlyName(name string) bool {

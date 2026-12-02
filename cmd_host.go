@@ -60,6 +60,7 @@ type hostResponse struct {
 }
 
 type hostRequest struct {
+	CodeOnly                   *selectedCodeOffer                  `json:"code_only,omitempty"`
 	AdmissionTargetRoot        string                              `json:"admission_target_root"`
 	AdmissionConfigPath        string                              `json:"admission_config_path"`
 	ExpectedVersion            string                              `json:"expected_version"`
@@ -147,6 +148,7 @@ type noodleHost struct {
 	openShellProfile        *loopruntime.OpenShellProfile
 	blocked                 bool
 	shutdown                *hostShutdown
+	codeOnlyResult          <-chan error
 	newRuntime              func(string, string, config.Config, loop.Dependencies) hostRuntime
 	prepareContext          hostPreparationReader
 	rolling                 *hostRolling
@@ -249,7 +251,7 @@ func hostCapabilities(platform string) map[string]any {
 	if platform == "darwin" && procx.NativeFixtureControlAvailable() {
 		sourceService = 1
 	}
-	return map[string]any{"schema": 1, "protocol": hostProtocol, "stateless_fixture_recovery": 1, "resident_request_binding": 1, "restricted_host_maintenance": 1, "existing_instance_admission": 1, "unaccepted_admission_transfer_readback": 1, "native_consumer_leases": 1, "native_consumer_worktrees": 1, "shared_service_adapter": "stateless_fixtures_only", "completed_context_cleanup": 1, "completed_host_retirement": rolling, "settled_request_readback": rolling, "external_task_config": 1, "resident_force_after_grace": force, "local_task_interrupt_custody": 1, "codex_native_runtime": force, "safe_host_switch": 0, "rolling_host_version": rolling, "shared_worker_quota": rolling, "openshell_pool_owner": rolling, "openshell_custody_version": 5, "openshell_session_readback_observer": sourceService, "openshell_rejected_review_handoff_readback": sourceService, "openshell_rejected_review_handoff_release": sourceService, "openshell_rejected_review_handoff_adoption": sourceService, "openshell_session_archive_streams": 1, "source_service_restore": sourceService, "source_service_upgrade": sourceService, "openshell_custody_versions": []int{4, 5, 6, 7}, "openshell_credential_delivery": 1, "gateway_host_handover": 1, "gateway_custody_release": 3, "worker_admission_policy": admission.WorkerAdmissionPolicy, "machine_worker_admission": 1, "machine_admission_policy": admission.MachineAdmissionPolicy, "machine_native_sample": machineMonitor, "machine_filesystem_sample": rolling, "machine_pre_control_admission": 1, "machine_preparation_observation_window_seconds": int(admission.MaxPreparationObservationWindow / time.Second), "machine_gc_release": 1, "machine_safe_pause": 0, "local_task_branch_retention": 1, "offline_original_request_readback": 1, "openshell_archive_recovery_local_branch_cleanup": rolling}
+	return map[string]any{"schema": 1, "protocol": hostProtocol, "stateless_fixture_recovery": 1, "resident_request_binding": 1, "restricted_host_maintenance": 1, "existing_instance_admission": 1, "unaccepted_admission_transfer_readback": 1, "native_consumer_leases": 1, "native_consumer_worktrees": 1, "shared_service_adapter": "stateless_fixtures_only", "completed_context_cleanup": 1, "completed_host_retirement": rolling, "selected_code_only_retirement": rolling, "settled_request_readback": rolling, "external_task_config": 1, "resident_force_after_grace": force, "local_task_interrupt_custody": 1, "codex_native_runtime": force, "safe_host_switch": 0, "rolling_host_version": rolling, "shared_worker_quota": rolling, "openshell_pool_owner": rolling, "openshell_custody_version": 5, "openshell_session_readback_observer": sourceService, "openshell_rejected_review_handoff_readback": sourceService, "openshell_rejected_review_handoff_release": sourceService, "openshell_rejected_review_handoff_adoption": sourceService, "openshell_session_archive_streams": 1, "source_service_restore": sourceService, "source_service_upgrade": sourceService, "openshell_custody_versions": []int{4, 5, 6, 7}, "openshell_credential_delivery": 1, "gateway_host_handover": 1, "gateway_custody_release": 3, "worker_admission_policy": admission.WorkerAdmissionPolicy, "machine_worker_admission": 1, "machine_admission_policy": admission.MachineAdmissionPolicy, "machine_native_sample": machineMonitor, "machine_filesystem_sample": rolling, "machine_pre_control_admission": 1, "machine_preparation_observation_window_seconds": int(admission.MaxPreparationObservationWindow / time.Second), "machine_gc_release": 1, "machine_safe_pause": 0, "local_task_branch_retention": 1, "offline_original_request_readback": 1, "openshell_archive_recovery_local_branch_cleanup": rolling}
 }
 
 func hostDirectory() (string, error) {
@@ -557,11 +559,18 @@ func serveHostWithSampler(shutdownRequested context.Context, sampler admission.S
 		select {
 		case <-shutdownSignal:
 			beginShutdown()
+		case err := <-h.codeOnlyResult:
+			h.codeOnlyResult = nil
+			if err == nil {
+				beginShutdown()
+			} else {
+				fmt.Fprintln(os.Stderr, "code-only retirement requires original readback:", err)
+			}
 		case result := <-finalized:
 			h.applyShutdownResult(result)
 		case <-switchTick.C:
 			h.reconcileFixtureLifecycle(ctx)
-			if h.shutdown == nil && h.rolling != nil && h.sourceService == nil && h.advanceRolling(ctx) {
+			if h.shutdown == nil && h.codeOnlyResult == nil && h.rolling != nil && h.sourceService == nil && h.advanceRolling(ctx) {
 				if err := h.saveResidentExitWitness(); err != nil {
 					return err
 				}
@@ -606,6 +615,14 @@ func serveHostWithSampler(shutdownRequested context.Context, sampler admission.S
 				}
 				continue
 			}
+			if h.codeOnlyResult != nil {
+				switch call.request.Operation {
+				case "resources", "status":
+				default:
+					call.reply <- hostError("refused", errors.New("selected code-only retirement is in progress"))
+					continue
+				}
+			}
 			if h.shutdown != nil && h.handleShutdownCall(call.request, call.reply) {
 				continue
 			}
@@ -615,6 +632,15 @@ func serveHostWithSampler(shutdownRequested context.Context, sampler admission.S
 					receipts = append(receipts, context.receipt)
 				}
 				call.reply <- hostViewObservation{Resources: h.viewResources(), Receipts: receipts}
+				continue
+			}
+			if call.request.Operation == hostCodeOnlyOperation {
+				err := h.startSelectedCodeRetirement(ctx, call.request)
+				if err != nil {
+					call.reply <- hostError("refused", err)
+				} else {
+					call.reply <- hostResponse{Status: "pending"}
+				}
 				continue
 			}
 			if call.request.Operation == "task_interruption_inspect" || call.request.Operation == "task_new_attempt" {

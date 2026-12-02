@@ -16,6 +16,7 @@ const (
 	TerminalAutoCompleted   TerminalCause = "auto-completed"
 	TerminalExplicitCleanup TerminalCause = "explicit-cleanup"
 	TerminalMigrationDetach TerminalCause = "migration-detach"
+	TerminalCodeOnlyRetired TerminalCause = "code-only-retired"
 )
 
 // TerminalCause is read only after Run returns. Empty means no recorded cause.
@@ -31,6 +32,7 @@ type releaseRequest struct {
 	continuation    *HostContinuation
 	archiveRecovery *archiveRecoveryRelease
 	archiveShutdown *archiveRecoveryShutdown
+	codeOnly        *CodeOnlyRetirement
 	ctx             context.Context
 	reply           chan error
 	cleanup         bool

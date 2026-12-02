@@ -82,7 +82,7 @@ func matchesRetirementGoalSelection(original []byte, selectionPath string, selec
 }
 
 func newHostCompletedRetirementCmd() *cobra.Command {
-	var goal, expected string
+	var goal, expected, request, expectedAttempt, expectedSession string
 	var worktrunkPath, worktrunkSHA string
 	var apply, machine, codeOnly bool
 	cmd := &cobra.Command{
@@ -95,6 +95,13 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 					return errors.New("code-only Worktrunk requires an absolute executable and exact SHA-256")
 				}
 				tool = &archive.FileRef{Path: worktrunkPath, SHA256: worktrunkSHA}
+			}
+			if cmd.Flags().Changed("request-file") && (!codeOnly || machine || !filepath.IsAbs(request)) {
+				return errors.New("original code-only request requires an absolute native --request-file")
+			}
+			if (cmd.Flags().Changed("expected-attempt") || cmd.Flags().Changed("expected-session") || apply && request != "") &&
+				(request == "" || !validCodeOnlyName(expectedAttempt) || !validCodeOnlyName(expectedSession)) {
+				return errors.New("selected code-only apply requires the exact original attempt and session")
 			}
 			if machine && (goal != "" || expected != "" || apply || codeOnly) {
 				return errors.New("machine readback cannot select a Goal, Host instance or apply retirement")
@@ -127,7 +134,11 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 			}
 			var result map[string]any
 			if codeOnly {
-				result, err = retireCodeOnlyHost(cmd.Context(), root, goal, expected, exe, tool, apply)
+				if request != "" {
+					result, err = retireSelectedCodeOnlyHost(cmd.Context(), root, goal, expected, exe, request, expectedAttempt, expectedSession, tool, apply)
+				} else {
+					result, err = retireCodeOnlyHost(cmd.Context(), root, goal, expected, exe, tool, apply)
+				}
 				if err != nil {
 					result["error"] = err.Error()
 				}
@@ -143,7 +154,10 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 	cmd.Flags().StringVar(&goal, "goal-file", "", "Original immutable Goal source")
 	cmd.Flags().StringVar(&expected, "expected-host-instance", "", "Original Host instance returned by readback")
 	cmd.Flags().BoolVar(&apply, "apply", false, "Reclaim only after original worker and resident settlement is proven")
-	cmd.Flags().BoolVar(&codeOnly, "code-only", false, "Retire an offline, never-created Worker while preserving its original branch")
+	cmd.Flags().BoolVar(&codeOnly, "code-only", false, "Retire the exact original local Host while preserving its branch")
+	cmd.Flags().StringVar(&request, "request-file", "", "Exact original native local task selection for code-only retirement")
+	cmd.Flags().StringVar(&expectedAttempt, "expected-attempt", "", "Exact original code-only attempt from readback")
+	cmd.Flags().StringVar(&expectedSession, "expected-session", "", "Exact original code-only session from readback")
 	cmd.Flags().StringVar(&worktrunkPath, "worktrunk", "", "Exact Worktrunk executable for an original, clean code-only checkout")
 	cmd.Flags().StringVar(&worktrunkSHA, "worktrunk-sha256", "", "Expected SHA-256 of the code-only Worktrunk executable")
 	cmd.Flags().BoolVar(&machine, "machine", false, "Read visible Noodle memory and original owner retirement eligibility without applying effects")
