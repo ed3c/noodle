@@ -32,12 +32,12 @@ func (s credentialSourceWaitInterruptedTransport) GetProviderCredentials(ctx con
 }
 
 func TestOpenShellCredentialWaitRecovery(t *testing.T) {
-	for _, mode := range []string{"transport outage", "reauthorization", "interrupted retrieval"} {
+	for _, mode := range []string{"transport outage", "launch lock contention", "reauthorization", "interrupted retrieval"} {
 		t.Run(mode, func(t *testing.T) {
 			sourceFixture, source, _, now := credentialFixture(t)
 			pinned := *sourceFixture.spec.CredentialSource
 			switch mode {
-			case "transport outage":
+			case "transport outage", "launch lock contention":
 				source.unavailable = true
 			case "reauthorization":
 				source.values[codexAccessKey].ExpirationTime = timestamppb.New(now.Add(-time.Minute))
@@ -55,6 +55,10 @@ func TestOpenShellCredentialWaitRecovery(t *testing.T) {
 				managedMarker(t, f.root, "provider-ready")
 			})
 			var recoveryCalls atomic.Int32
+			var expectedChecks int32 = 1
+			if mode == "launch lock contention" {
+				expectedChecks++
+			}
 			type recoveryObservation struct {
 				source  OpenShellCredentialSource
 				timeout time.Duration
@@ -62,7 +66,11 @@ func TestOpenShellCredentialWaitRecovery(t *testing.T) {
 			atRecovery := make(chan recoveryObservation, 1)
 			finishRecovery := make(chan struct{})
 			f.owner.credentialSourceRecovery = func(ctx context.Context, bound OpenShellCredentialSource) (OpenShellSourceLaunchResult, error) {
-				if recoveryCalls.Add(1) == 1 {
+				check := recoveryCalls.Add(1)
+				if check < expectedChecks {
+					return OpenShellSourceLaunchResult{Status: "blocked", Requires: "source_launch_lock"}, nil
+				}
+				if check == expectedChecks {
 					deadline, _ := ctx.Deadline()
 					atRecovery <- recoveryObservation{source: bound, timeout: time.Until(deadline)}
 					select {
@@ -120,7 +128,7 @@ func TestOpenShellCredentialWaitRecovery(t *testing.T) {
 				}
 			}
 			switch mode {
-			case "transport outage":
+			case "transport outage", "launch lock contention":
 				select {
 				case observed := <-atRecovery:
 					bound := observed.source
@@ -144,9 +152,9 @@ func TestOpenShellCredentialWaitRecovery(t *testing.T) {
 				poll(func() bool {
 					source.mu.Lock()
 					defer source.mu.Unlock()
-					return source.gets >= 2
+					return source.gets > int(expectedChecks)
 				})
-				if len(custody.Snapshot().Records) != 0 || recoveryCalls.Load() != 1 {
+				if len(custody.Snapshot().Records) != 0 || recoveryCalls.Load() != expectedChecks {
 					t.Fatal("successful launch bypassed authenticated Source readback or triggered again during the same wait")
 				}
 				source.mu.Lock()
@@ -182,8 +190,8 @@ func TestOpenShellCredentialWaitRecovery(t *testing.T) {
 			}
 			final, workers := readReceipt(), custody.Snapshot().Records
 			switch mode {
-			case "transport outage":
-				if recoveryCalls.Load() != 1 || final.CredentialSourceRecovery == nil || final.CredentialSourceRecovery.Status != "started" {
+			case "transport outage", "launch lock contention":
+				if recoveryCalls.Load() != expectedChecks || final.CredentialSourceRecovery == nil || final.CredentialSourceRecovery.Status != "started" {
 					t.Fatal("original dispatch did not retain its single Source launch observation")
 				}
 				task := OpenShellTask{original.OrderID, original.AttemptID, original.SessionID}

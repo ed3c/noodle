@@ -75,7 +75,8 @@ type OpenShellGateway struct {
 	credentialTLS *OpenShellTLS
 	credentialNow func() time.Time
 
-	credentialSourceRecovery func(context.Context, OpenShellCredentialSource) (OpenShellSourceLaunchResult, error)
+	credentialSourceRecovery  func(context.Context, OpenShellCredentialSource) (OpenShellSourceLaunchResult, error)
+	credentialSourceReconcile func(context.Context, OpenShellCredentialSource) []string
 }
 
 // NewOpenShellGateway reserves canonical local custody before any service spawn.
