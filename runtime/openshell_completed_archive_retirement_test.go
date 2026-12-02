@@ -70,7 +70,7 @@ func TestColdCompletedSetVerifiesAllStoppedVMs(t *testing.T) {
 	offline[1].Binding.OrderID = "second-order"
 	offline[1].Binding.WorktreePath = filepath.Join(filepath.Dir(binding.WorktreePath), "second-worktree")
 	offline[1].Binding.RetryCount = 0
-	if err := verifyColdStoppedSet(storage, offlineCustody.Records, offline,
+	if err := verifyColdStoppedSet(storage, storage.Root, offlineCustody.Records, offline,
 		func(ColdCompletedSession, OpenShellCustodyRecord) error { return nil }); err != nil {
 		t.Fatalf("exact stopped sessions from distinct orders must qualify for offline code-only retirement: %v", err)
 	}
@@ -146,6 +146,18 @@ func TestColdCompletedSetVerifiesAllStoppedVMs(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "retirement is already recorded") || offerCount != 0 || owner.attempted {
 		t.Fatalf("prior retirement reached the maintenance start offer: %v count=%d", err, offerCount)
 	}
+	staged := filepath.Join(filepath.Dir(storage.Root), ".vm-retiring-"+strings.Repeat("a", 32))
+	if err := os.Rename(storage.Root, staged); err != nil {
+		t.Fatal(err)
+	}
+	alreadyVerifiedDispatch := func(ColdCompletedSession, OpenShellCustodyRecord) error { return nil }
+	if err := verifyColdStoppedSet(storage, staged, custody.Records, sessions, alreadyVerifiedDispatch); err != nil {
+		t.Fatalf("staging changed the original storage binding of a previously archived VM: %v", err)
+	}
+	custody.Records[0].Retirement.Storage.Root = staged
+	if err := verifyColdStoppedSet(storage, staged, custody.Records, sessions, alreadyVerifiedDispatch); err == nil {
+		t.Fatal("accepted a staged pathname instead of the original archive storage binding")
+	}
 }
 
 func TestOfflineCodeOnlyReadbackPreservesPublishedProgressOutcome(t *testing.T) {
@@ -218,6 +230,59 @@ func TestOfflineCodeOnlyReadbackPreservesPublishedProgressOutcome(t *testing.T) 
 	writeReadbackJSON(t, ref.Path, receipt)
 	if _, _, err := ReadOfflineCodeOnlySession(t.Context(), r.config.RuntimeDir, r.config.ContextID, binding.WorktreePath, binding); err == nil {
 		t.Fatal("offline readback accepted progress with missing source proof")
+	}
+}
+
+func TestOfflineCodeOnlyResumeReverifiesTheStagedVM(t *testing.T) {
+	r, binding, fixture, storage := retirementRuntimeFixture(t, "completed")
+	session, _, err := ReadOfflineCodeOnlySession(t.Context(), r.config.RuntimeDir, r.config.ContextID, binding.WorktreePath, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	custody := fixture.owner.custody.Snapshot()
+	sessions := []ColdCompletedSession{session}
+	sandbox := filepath.Join("sandboxes", session.SandboxID)
+	if err := os.MkdirAll(filepath.Join(storage.Root, sandbox), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(storage.Root, sandbox, "stopped"), []byte("stopped\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	instance := strings.Repeat("a", 32)
+	stage := filepath.Join(filepath.Dir(storage.Root), ".vm-retiring-"+instance)
+	if err := os.Rename(storage.Root, stage); err != nil {
+		t.Fatal(err)
+	}
+	verify := func() error {
+		return VerifyStagedOfflineCodeOnlySessions(r.config.Profile, custody, sessions, instance)
+	}
+	if err := verify(); err != nil {
+		t.Fatalf("refused original stopped evidence after staging: %v", err)
+	}
+	if err := VerifyStagedOfflineCodeOnlySessions(r.config.Profile, custody, sessions, strings.Repeat("b", 32)); err == nil {
+		t.Fatal("accepted another Host staging directory")
+	}
+	if err := os.Mkdir(storage.Root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(); err == nil {
+		t.Fatal("accepted both canonical and staged VM directories")
+	}
+	if err := os.Remove(storage.Root); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(stage, sandbox, "stopped")
+	if err := os.WriteFile(marker, []byte("running\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(); err == nil || !strings.Contains(err.Error(), "stop marker differs") {
+		t.Fatalf("accepted a changed staged VM stop marker: %v", err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(); !os.IsNotExist(err) {
+		t.Fatalf("accepted a missing staged VM stop marker: %v", err)
 	}
 }
 

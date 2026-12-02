@@ -255,7 +255,7 @@ func verifyColdCompletedCustody(profile OpenShellProfile, custody OpenShellCusto
 			return none, fmt.Errorf("original archived checkout Gateway has an unresolved credential effect")
 		}
 	}
-	return openShellVMStorageForProfile(profile)
+	return openShellVMStorageBinding(profile)
 }
 
 func verifyColdCompletedSet(storage openShellVMStorage, records []OpenShellCustodyRecord, sessions []ColdCompletedSession) error {
@@ -266,10 +266,10 @@ func verifyColdCompletedSet(storage openShellVMStorage, records []OpenShellCusto
 			return fmt.Errorf("original completed archived checkout attempt set differs")
 		}
 	}
-	return verifyColdStoppedSet(storage, records, sessions, nil)
+	return verifyColdStoppedSet(storage, storage.Root, records, sessions, nil)
 }
 
-func verifyColdStoppedSet(storage openShellVMStorage, records []OpenShellCustodyRecord, sessions []ColdCompletedSession,
+func verifyColdStoppedSet(storage openShellVMStorage, physicalRoot string, records []OpenShellCustodyRecord, sessions []ColdCompletedSession,
 	verifyOffline func(ColdCompletedSession, OpenShellCustodyRecord) error) error {
 	if len(records) != len(sessions) {
 		return fmt.Errorf("original custody session count differs")
@@ -280,7 +280,7 @@ func verifyColdStoppedSet(storage openShellVMStorage, records []OpenShellCustody
 	}
 	present := make(map[string]bool, len(records))
 	sandboxes, nativeAttempts, sessionIDs := map[string]bool{}, map[string]bool{}, map[string]bool{}
-	root := filepath.Join(storage.Root, "sandboxes")
+	root := filepath.Join(physicalRoot, "sandboxes")
 	for _, session := range sessions {
 		binding := session.Binding
 		if session.CandidateHead == "" || session.NativeAttemptID == "" || binding.SessionID == "" ||
@@ -311,7 +311,7 @@ func verifyColdStoppedSet(storage openShellVMStorage, records []OpenShellCustody
 		if record.Retirement != nil && (verifyOffline == nil || !record.Retirement.Retired || record.Retirement.Storage != storage) {
 			return fmt.Errorf("original sandbox retirement is already recorded: %s", id)
 		}
-		exists, err := storage.sandboxPresent(id)
+		exists, err := storage.sandboxPresentAt(physicalRoot, id)
 		if err != nil {
 			return err
 		}

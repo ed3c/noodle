@@ -17,6 +17,14 @@ type openShellVMStorage struct {
 }
 
 func openShellVMStorageForProfile(profile OpenShellProfile) (openShellVMStorage, error) {
+	storage, err := openShellVMStorageBinding(profile)
+	if err != nil {
+		return storage, err
+	}
+	return storage, storage.verify()
+}
+
+func openShellVMStorageBinding(profile OpenShellProfile) (openShellVMStorage, error) {
 	if err := VerifyOpenShellProfile(profile); err != nil {
 		return openShellVMStorage{}, err
 	}
@@ -37,7 +45,7 @@ func openShellVMStorageForProfile(profile OpenShellProfile) (openShellVMStorage,
 	if err != nil {
 		return openShellVMStorage{}, err
 	}
-	return storage, storage.verify()
+	return storage, nil
 }
 
 func readOpenShellVMRoot(ref SessionReadbackFileRef) (string, error) {
@@ -82,6 +90,10 @@ func readOpenShellVMRoot(ref SessionReadbackFileRef) (string, error) {
 }
 
 func (storage openShellVMStorage) verify() error {
+	return storage.verifyAt(storage.Root)
+}
+
+func (storage openShellVMStorage) verifyAt(physicalRoot string) error {
 	root, err := readOpenShellVMRoot(storage.Config)
 	if err != nil {
 		return err
@@ -89,28 +101,32 @@ func (storage openShellVMStorage) verify() error {
 	if root != storage.Root {
 		return fmt.Errorf("original VM state directory differs")
 	}
-	canonical, err := filepath.EvalSymlinks(root)
+	canonical, err := filepath.EvalSymlinks(physicalRoot)
 	if err != nil {
 		return err
 	}
-	info, err := os.Lstat(root)
+	info, err := os.Lstat(physicalRoot)
 	if err != nil {
 		return err
 	}
-	if canonical != root || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	if canonical != physicalRoot || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("original VM state root is not a canonical directory")
 	}
 	return nil
 }
 
 func (storage openShellVMStorage) sandboxPresent(sandboxID string) (bool, error) {
+	return storage.sandboxPresentAt(storage.Root, sandboxID)
+}
+
+func (storage openShellVMStorage) sandboxPresentAt(physicalRoot, sandboxID string) (bool, error) {
 	if sandboxID == "" || filepath.Base(sandboxID) != sandboxID || sandboxID == "." || sandboxID == ".." || strings.ContainsRune(sandboxID, 0) {
 		return false, fmt.Errorf("original VM storage identity is invalid")
 	}
-	if err := storage.verify(); err != nil {
+	if err := storage.verifyAt(physicalRoot); err != nil {
 		return false, err
 	}
-	root := filepath.Join(storage.Root, "sandboxes")
+	root := filepath.Join(physicalRoot, "sandboxes")
 	canonical, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return false, err
@@ -120,7 +136,7 @@ func (storage openShellVMStorage) sandboxPresent(sandboxID string) (bool, error)
 	}
 	info, err := os.Lstat(filepath.Join(root, sandboxID))
 	if os.IsNotExist(err) {
-		return false, storage.verify()
+		return false, storage.verifyAt(physicalRoot)
 	}
 	if err != nil {
 		return false, err
@@ -128,7 +144,7 @@ func (storage openShellVMStorage) sandboxPresent(sandboxID string) (bool, error)
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return false, fmt.Errorf("original VM state is not an owned directory")
 	}
-	return true, storage.verify()
+	return true, storage.verifyAt(physicalRoot)
 }
 
 // VerifyRetiredGoalVMStorage binds the generated VM directory and local

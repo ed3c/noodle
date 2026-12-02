@@ -107,7 +107,11 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 	if err != nil {
 		return result, err
 	}
-	storagePhase, err := offlineCodeStorageState(generation.Directory, intent, storagePresent)
+	staged, err := offlineCodeRuntimeStaged(plan)
+	if err != nil {
+		return result, err
+	}
+	storagePhase, err := offlineCodeStorageState(generation.Directory, intent, storagePresent, staged)
 	if err != nil {
 		return result, err
 	}
@@ -121,7 +125,7 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 	if err := verifyOfflineCodeBeforeReclaim(ctx, machine, plan, generation, profile, budget, storagePhase); err != nil {
 		return result, err
 	}
-	if storagePhase == offlineCodeStorageAbsent {
+	if storagePhase != offlineCodeStoragePending {
 		if err := verifySettledOfflineCodeLeases(ctx, machine, plan, generation, intent); err != nil {
 			return result, err
 		}
@@ -174,7 +178,7 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 }
 
 func settleOfflineCodeHost(ctx context.Context, machine string, plan offlineCodePlan, intent loopruntime.SessionReadbackFileRef, generation hostGeneration, profile loopruntime.OpenShellProfile, library string, budget *admission.Budget, storagePhase offlineCodeStoragePhase) error {
-	if storagePhase == offlineCodeStorageAbsent && generation.State != "exited" {
+	if storagePhase != offlineCodeStoragePending && generation.State != "exited" {
 		return errors.New("original offline Host was not fenced before storage removal")
 	}
 	if err := fenceOfflineCodeHost(plan, generation); err != nil {
@@ -204,7 +208,7 @@ func settleOfflineCodeHost(ctx context.Context, machine string, plan offlineCode
 	if err := verify(); err != nil {
 		return err
 	}
-	if storagePhase == offlineCodeStoragePending {
+	if storagePhase != offlineCodeStorageAbsent {
 		if _, err := writeSelectedCodeFile(filepath.Join(generation.Directory, offlineCodeStorageOfferFile), intent); err != nil {
 			return err
 		}
@@ -303,7 +307,7 @@ func reclaimOfflineCodeCheckout(ctx context.Context, intent loopruntime.SessionR
 	if err != nil {
 		return loopruntime.SessionReadbackFileRef{}, err
 	}
-	if storagePhase == offlineCodeStorageAbsent && present {
+	if storagePhase != offlineCodeStoragePending && present {
 		return loopruntime.SessionReadbackFileRef{}, errors.New("original offline checkout is present after VM removal")
 	}
 	if present {

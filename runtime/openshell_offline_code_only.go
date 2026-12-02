@@ -2,9 +2,12 @@ package runtime
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 
 	pb "github.com/NVIDIA/OpenShell/sdk/go/proto/openshellv1"
 	"github.com/poteto/noodle/internal/workspaceartifacts"
@@ -69,6 +72,19 @@ func ReadOfflineCodeOnlySession(ctx context.Context, runtimeDir, contextID, repo
 // whole inactive Gateway. Sessions from different orders may share it, but none
 // can be omitted. This check proves neither executable absence nor retirement.
 func VerifyOfflineCodeOnlySessions(profile OpenShellProfile, custody OpenShellCustodyState, sessions []ColdCompletedSession) error {
+	return verifyOfflineCodeOnlySessions(profile, custody, sessions, "")
+}
+
+// VerifyStagedOfflineCodeOnlySessions reads the exact VM retirement sibling.
+// Its caller must hold original custody and verify the saved removal offer.
+func VerifyStagedOfflineCodeOnlySessions(profile OpenShellProfile, custody OpenShellCustodyState, sessions []ColdCompletedSession, instance string) error {
+	if raw, err := hex.DecodeString(instance); err != nil || len(raw) != 16 || strings.ToLower(instance) != instance {
+		return fmt.Errorf("original staged VM Host instance differs")
+	}
+	return verifyOfflineCodeOnlySessions(profile, custody, sessions, instance)
+}
+
+func verifyOfflineCodeOnlySessions(profile OpenShellProfile, custody OpenShellCustodyState, sessions []ColdCompletedSession, stagedInstance string) error {
 	for _, session := range sessions {
 		switch session.OutcomeStatus {
 		case StatusCompleted, StatusCancelled, StatusFailed:
@@ -80,7 +96,14 @@ func VerifyOfflineCodeOnlySessions(profile OpenShellProfile, custody OpenShellCu
 	if err != nil {
 		return err
 	}
-	return verifyColdStoppedSet(storage, custody.Records, sessions, verifyOfflineDispatchCustody)
+	physicalRoot := storage.Root
+	if stagedInstance != "" {
+		if _, err := os.Lstat(storage.Root); filepath.Base(storage.Root) != "vm" || !os.IsNotExist(err) {
+			return fmt.Errorf("original VM state directory is not exclusively staged")
+		}
+		physicalRoot = filepath.Join(filepath.Dir(storage.Root), ".vm-retiring-"+stagedInstance)
+	}
+	return verifyColdStoppedSet(storage, physicalRoot, custody.Records, sessions, verifyOfflineDispatchCustody)
 }
 
 // VerifyOfflineCodeOnlyStoppedSession refreshes the stop evidence for the one

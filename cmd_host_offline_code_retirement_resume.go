@@ -24,13 +24,14 @@ type offlineCodeStoragePhase int
 
 const (
 	offlineCodeStoragePending offlineCodeStoragePhase = iota
+	offlineCodeStorageStaged
 	offlineCodeStorageAbsent
 )
 
-// An exact offer survives an interrupted removal. With storage independently
-// absent, it allows lease settlement to continue without another disk effect.
-// An absent tree and the saved retirement intent alone are insufficient.
-func offlineCodeStorageState(dir string, intent loopruntime.SessionReadbackFileRef, storagePresent bool) (offlineCodeStoragePhase, error) {
+// An exact offer binds an interrupted rename or removal to the saved plan.
+// Staging still requires fresh stop markers. Independently absent storage
+// permits lease settlement without another disk effect.
+func offlineCodeStorageState(dir string, intent loopruntime.SessionReadbackFileRef, storagePresent, staged bool) (offlineCodeStoragePhase, error) {
 	offer, err := readOfflineCodeStorageCheckpoint(dir, offlineCodeStorageOfferFile, intent)
 	if err != nil {
 		return offlineCodeStoragePending, err
@@ -41,6 +42,12 @@ func offlineCodeStorageState(dir string, intent loopruntime.SessionReadbackFileR
 	}
 	if done && (!offer || storagePresent) {
 		return offlineCodeStoragePending, errors.New("original offline storage completion conflicts with current storage or removal offer")
+	}
+	if staged {
+		if !offer || !storagePresent {
+			return offlineCodeStoragePending, errors.New("original staged offline VM has no verified removal offer or storage")
+		}
+		return offlineCodeStorageStaged, nil
 	}
 	if storagePresent {
 		return offlineCodeStoragePending, nil
@@ -79,11 +86,11 @@ func verifyOfflineCodeBeforeReclaim(ctx context.Context, machine string, plan of
 	if err := loopruntime.VerifyRetiredGoalVMStorage(plan.Root, plan.Profile, plan.Template); err != nil {
 		return err
 	}
-	if storagePhase == offlineCodeStoragePending {
+	if storagePhase != offlineCodeStorageAbsent {
 		if err := loopruntime.VerifySessionReadbackFiles(map[string]loopruntime.SessionReadbackFileRef{"original quota": plan.QuotaSource}); err != nil {
 			return err
 		}
-		if err := verifyOfflineCodeVM(plan, profile); err != nil {
+		if err := verifyOfflineCodeVM(plan, profile, storagePhase); err != nil {
 			return err
 		}
 	} else if present, err := reclaimOfflineCodeRuntime(plan, false); err != nil || present {
@@ -132,7 +139,7 @@ func verifyOfflineCodeBeforeCheckout(ctx context.Context, machine string, plan o
 	return budget.VerifyOfflineCodeOnlyWorkerLease(task.Lease)
 }
 
-func verifyOfflineCodeVM(plan offlineCodePlan, profile loopruntime.OpenShellProfile) error {
+func verifyOfflineCodeVM(plan offlineCodePlan, profile loopruntime.OpenShellProfile, storagePhase offlineCodeStoragePhase) error {
 	var custody loopruntime.OpenShellCustodyState
 	ref, err := loopruntime.ReadSessionReadbackFile(plan.Custody.Path, &custody)
 	if err != nil || ref != plan.Custody {
@@ -142,6 +149,9 @@ func verifyOfflineCodeVM(plan offlineCodePlan, profile loopruntime.OpenShellProf
 	sessions := make([]loopruntime.ColdCompletedSession, 0, len(plan.Tasks))
 	for _, task := range plan.Tasks {
 		sessions = append(sessions, task.Session)
+	}
+	if storagePhase == offlineCodeStorageStaged {
+		return loopruntime.VerifyStagedOfflineCodeOnlySessions(profile, custody, sessions, plan.Instance)
 	}
 	return loopruntime.VerifyOfflineCodeOnlySessions(profile, custody, sessions)
 }
@@ -241,7 +251,7 @@ func verifyOfflineCodeLeasesAndBranches(ctx context.Context, machine string, pla
 	if err != nil || resident.Owner != plan.Root+"/resident" || resident.Source.Purpose != "host-resident" ||
 		resident.Source.Bindings["host_root"] != plan.Root || resident.Source.Bindings["binary_path"] != generation.Binary ||
 		resident.Source.Bindings["binary_sha256"] != generation.SHA || resident.SessionBound || !resident.EffectsPossible ||
-		(storagePhase == offlineCodeStoragePending && resident.Closed) {
+		(storagePhase != offlineCodeStorageAbsent && resident.Closed) {
 		return errors.Join(errors.New("original offline resident preparation differs"), err)
 	}
 	for _, task := range plan.Tasks {

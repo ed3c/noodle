@@ -106,14 +106,17 @@ func TestOfflineCodeOnlyAcceptsOnlyOwnCustodyLock(t *testing.T) {
 
 func TestOfflineCodeResumeRequiresSameStorageOffer(t *testing.T) {
 	for _, test := range []struct {
-		name           string
-		offer, done    string
-		storagePresent bool
-		wantPhase      offlineCodeStoragePhase
-		wantError      bool
+		name                   string
+		offer, done            string
+		storagePresent, staged bool
+		wantPhase              offlineCodeStoragePhase
+		wantError              bool
 	}{
 		{name: "first pass with storage", storagePresent: true, wantPhase: offlineCodeStoragePending},
 		{name: "interrupted before removal", offer: "original", storagePresent: true, wantPhase: offlineCodeStoragePending},
+		{name: "interrupted after staging", offer: "original", storagePresent: true, staged: true, wantPhase: offlineCodeStorageStaged},
+		{name: "staged tree without an offer", storagePresent: true, staged: true, wantError: true},
+		{name: "staged tree after removal checkpoint", offer: "original", done: "original", storagePresent: true, staged: true, wantError: true},
 		{name: "removal completed before checkpoint", offer: "original", wantPhase: offlineCodeStorageAbsent},
 		{name: "removal checkpoint saved before lease return", offer: "original", done: "original", wantPhase: offlineCodeStorageAbsent},
 		{name: "absent storage without offer", wantError: true},
@@ -143,7 +146,7 @@ func TestOfflineCodeResumeRequiresSameStorageOffer(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			phase, err := offlineCodeStorageState(dir, intent, test.storagePresent)
+			phase, err := offlineCodeStorageState(dir, intent, test.storagePresent, test.staged)
 			if test.wantError {
 				if err == nil {
 					t.Fatalf("unverified storage state authorized continuation, phase %v", phase)
@@ -195,9 +198,11 @@ func TestOfflineCodeResumeKeepsReappearedCheckoutAndRequiresExactBranch(t *testi
 		t.Fatalf("exact original branch before checkout removal: %v", err)
 	}
 	const reappeared = "original offline checkout is present after VM removal"
-	if _, err := reclaimOfflineCodeCheckout(t.Context(), loopruntime.SessionReadbackFileRef{}, archive.FileRef{}, dir,
-		task, offlineCodeStorageAbsent, func() error { t.Fatal("post-deletion resume attempted to prepare a Worktrunk effect"); return nil }); err == nil || err.Error() != reappeared {
-		t.Fatalf("post-deletion resume should preserve a reappeared checkout: %v", err)
+	for _, phase := range []offlineCodeStoragePhase{offlineCodeStorageStaged, offlineCodeStorageAbsent} {
+		if _, err := reclaimOfflineCodeCheckout(t.Context(), loopruntime.SessionReadbackFileRef{}, archive.FileRef{}, dir,
+			task, phase, func() error { t.Fatal("resume attempted to prepare another Worktrunk effect"); return nil }); err == nil || err.Error() != reappeared {
+			t.Fatalf("resuming phase %v should preserve a reappeared checkout: %v", phase, err)
+		}
 	}
 	if _, err := os.Stat(checkout); err != nil {
 		t.Fatalf("reappeared checkout should stay on disk: %v", err)

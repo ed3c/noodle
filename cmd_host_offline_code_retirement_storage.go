@@ -5,9 +5,22 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 )
+
+func offlineCodeRuntimeStaged(plan offlineCodePlan) (bool, error) {
+	path := filepath.Join(plan.Root, "openshell", ".vm-retiring-"+plan.Instance)
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil || !info.IsDir() {
+		return false, errors.Join(errors.New("original staged offline VM storage is not a directory"), err)
+	}
+	return true, nil
+}
 
 // A cold code-only disposal owns the stopped sandbox and residual socket
 // inventory as well as the reusable images. Unknown entries refuse deletion.
