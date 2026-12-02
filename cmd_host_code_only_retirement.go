@@ -15,13 +15,14 @@ import (
 	"github.com/poteto/noodle/internal/lockfile"
 	"github.com/poteto/noodle/internal/state"
 	loopruntime "github.com/poteto/noodle/runtime"
+	"github.com/poteto/noodle/worktree"
 )
 
 var codeOnlyCommit = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
 type codeOnlyDispatch struct {
 	Version                                                 int
-	ContextID, OrderID, AttemptID, SessionID, Phase         string
+	ContextID, OrderID, AttemptID, SessionID, Phase, Target string
 	CandidateHead, ProgressHead                             string
 	Worker, Progress, ProgressSource, Delivery, Maintenance json.RawMessage
 	Baseline                                                struct{ Head string }
@@ -34,6 +35,7 @@ type codeOnlyDispatch struct {
 func (d codeOnlyDispatch) unstarted(b admission.MachineSessionBinding, head string) bool {
 	if d.Version != 1 || b.Runtime != "openshell" || d.ContextID != b.ContextID || d.OrderID != b.OrderID ||
 		!validCodeOnlyName(d.AttemptID) || d.SessionID != b.SessionID || !codeOnlyCommit.MatchString(head) ||
+		d.Target != filepath.Join(b.ProjectDir, ".worktrees", filepath.Base(b.WorktreePath)) ||
 		d.Baseline.Head != head || d.CandidateHead != "" || d.ProgressHead != "" || d.Outcome.HasDeliverable ||
 		(d.Phase != "credential_waiting" && d.Phase != "prepared") ||
 		(d.Outcome.Status != "failed" && d.Outcome.Status != "cancelled") {
@@ -130,27 +132,40 @@ func retireCodeOnlyHost(ctx context.Context, library, goalPath, instance, execut
 	}
 	result["host_root"], result["host_instance_id"], result["process_group_absent"] = host, instance, true
 	result["effects"] = []string{}
-	var sources map[string]admission.MachineSettlementFile
+	var binding admission.MachineSessionBinding
+	var archivedSources map[string]admission.MachineSettlementFile
 	if len(leases) == 1 {
 		lease := leases[0]
-		b := lease.Binding
-		if b == nil || !validCodeOnlyName(b.SessionID) || !validCodeOnlyName(filepath.Base(b.WorktreePath)) ||
-			b.ProjectDir != current.ProjectDir || !strings.HasPrefix(b.ProjectDir, filepath.Join(host, "controls")+string(os.PathSeparator)) {
+		if lease.Binding == nil || lease.ID != current.ContextID {
 			return result, errors.New("original code-only Worker binding is missing or foreign")
 		}
-		checkout := filepath.Join(b.ProjectDir, ".worktrees", filepath.Base(b.WorktreePath))
-		for _, path := range []string{b.WorktreePath, checkout} {
-			if _, err := os.Lstat(path); !os.IsNotExist(err) {
-				return result, errors.New("original Worker checkout still exists or its removal is unknown")
-			}
-		}
-		sources, err = codeOnlyBranchWitness(ctx, *b)
+		binding = *lease.Binding
+	} else {
+		audit, err := admission.ReadReturnedUncreatedWorker(dir, machineOwner, current.ContextID, current.ProjectDir)
 		if err != nil {
 			return result, err
 		}
-		sources["resident_exit"] = admission.MachineSettlementFile{Path: exit.Path, SHA256: exit.SHA256}
-		result["code_only_sources"] = sources
+		binding, archivedSources = audit.Binding(), audit.Sources
 	}
+	if !validCodeOnlyName(binding.SessionID) || !validCodeOnlyName(filepath.Base(binding.WorktreePath)) ||
+		binding.ProjectDir != current.ProjectDir || !strings.HasPrefix(binding.ProjectDir, filepath.Join(host, "controls")+string(os.PathSeparator)) {
+		return result, errors.New("original code-only Worker binding is missing or foreign")
+	}
+	checkout := filepath.Join(binding.ProjectDir, ".worktrees", filepath.Base(binding.WorktreePath))
+	for _, path := range []string{binding.WorktreePath, checkout} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			return result, errors.New("original Worker checkout still exists or its removal is unknown")
+		}
+	}
+	sources, err := codeOnlyBranchWitness(ctx, binding)
+	if err != nil {
+		return result, err
+	}
+	sources["resident_exit"] = admission.MachineSettlementFile{Path: exit.Path, SHA256: exit.SHA256}
+	if len(leases) == 0 && !reflect.DeepEqual(sources, archivedSources) {
+		return result, errors.New("original returned code-only Worker evidence changed")
+	}
+	result["code_only_sources"] = sources
 	present, err := reclaimCompletedHostRuntime(host, instance, false)
 	if err != nil {
 		return result, err
@@ -274,7 +289,12 @@ func codeOnlyBranchWitness(ctx context.Context, b admission.MachineSessionBindin
 		return nil, err
 	}
 	branch := "refs/heads/" + attempt.WorktreeName
-	command := exec.CommandContext(ctx, "git", "-C", b.ProjectDir, "rev-parse", "--verify", "--end-of-options", branch+"^{commit}")
+	var control worktree.TaskControl
+	if _, err := loopruntime.ReadSessionReadbackFile(filepath.Join(filepath.Dir(b.ProjectDir), "control.json"), &control); err != nil ||
+		control.Status != "prepared" || control.ControlRoot != b.ProjectDir || !filepath.IsAbs(control.Repository) {
+		return nil, errors.Join(errors.New("original code-only control repository differs"), err)
+	}
+	command := exec.CommandContext(ctx, "git", "-C", control.Repository, "rev-parse", "--verify", "--end-of-options", branch+"^{commit}")
 	command.Env = retirementGitEnvironment()
 	raw, err := command.Output()
 	if err != nil || !dispatch.unstarted(b, strings.TrimSpace(string(raw))) {

@@ -10,6 +10,56 @@ import (
 	"github.com/poteto/noodle/internal/filex"
 )
 
+type codeOnlyWorkerAudit struct {
+	Schema  int                              `json:"schema"`
+	ID      string                           `json:"lease_id"`
+	Lease   machineLease                     `json:"original_allocation"`
+	Sources map[string]MachineSettlementFile `json:"sources"`
+}
+
+// ReadReturnedUncreatedWorker proves that an absent first-attempt allocation
+// was removed by code-only retirement rather than missing from inventory.
+func ReadReturnedUncreatedWorker(dir, owner, contextID, project string) (codeOnlyWorkerAudit, error) {
+	var audit codeOnlyWorkerAudit
+	if !managedSwitchHex(contextID, 16) {
+		return audit, errors.New("original code-only worker context differs")
+	}
+	path := filepath.Join(dir, "code-only-"+contextID+".json")
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return audit, errors.Join(errors.New("original code-only allocation audit missing"), err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return audit, err
+	}
+	if err := json.Unmarshal(raw, &audit); err != nil {
+		return audit, err
+	}
+	lease := audit.Lease
+	if audit.Schema != 1 || audit.ID != contextID || lease.Owner != owner || lease.ContextID != contextID ||
+		lease.Binding == nil || lease.Binding.ContextID != contextID || lease.Binding.ProjectDir != project ||
+		!lease.PreparationPromoted || lease.Settlement != nil || !lease.EffectsPossible {
+		return audit, errors.New("original code-only allocation audit differs")
+	}
+	if err := errors.Join(validateMachinePreparation(lease), validateMachineLeaseSettlement(lease),
+		verifyMachineSettlementFiles(audit.Sources)); err != nil {
+		return audit, err
+	}
+	state, err := readArchivedMachineJournal(dir)
+	if err != nil {
+		return audit, err
+	}
+	if _, held := state.Leases[contextID]; held {
+		return audit, errors.New("original code-only allocation has not returned")
+	}
+	return audit, nil
+}
+
+func (a codeOnlyWorkerAudit) Binding() MachineSessionBinding {
+	return *a.Lease.Binding
+}
+
 // ReturnUncreatedWorker keeps a durable copy of the exact abandoned allocation
 // before removing it from the capacity ledger. The ledger format stays readable
 // by older installations. The native owner supplies a fresh, offline readback.
@@ -17,7 +67,7 @@ func (b *Budget) ReturnUncreatedWorker(original MachineSessionLease, sources map
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.machine == nil || b.shared == nil || readback == nil || original.Binding == nil ||
-		original.Owner != b.machine.owner || !managedSwitchHex(original.ID, 16) ||
+		original.Owner != b.machine.owner || !managedSwitchHex(original.ID, 16) || original.ID != original.ContextID ||
 		original.ContextID != original.Binding.ContextID || original.Binding.Runtime != "openshell" {
 		return errors.New("original code-only worker authority differs")
 	}
@@ -55,12 +105,7 @@ func (b *Budget) ReturnUncreatedWorker(original MachineSessionLease, sources map
 		if err := readback(); err != nil {
 			return false, err
 		}
-		audit, err := json.Marshal(struct {
-			Schema  int                              `json:"schema"`
-			ID      string                           `json:"lease_id"`
-			Lease   machineLease                     `json:"original_allocation"`
-			Sources map[string]MachineSettlementFile `json:"sources"`
-		}{1, original.ID, lease, sources})
+		audit, err := json.Marshal(codeOnlyWorkerAudit{1, original.ID, lease, sources})
 		if err != nil {
 			return false, err
 		}

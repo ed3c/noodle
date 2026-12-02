@@ -26,3 +26,13 @@ func TestCodeOnlyWorkerReturnRefusesAnAllocationWithoutOriginalPreparation(t *te
 		t.Fatalf("refusal wrote an audit receipt: %v", err)
 	}
 }
+
+func TestCodeOnlyAbsentAllocationRequiresAnOriginalAudit(t *testing.T) {
+	budget, _, lease, proof := settlementFixture(t)
+	if err := budget.SettleMachineSession(lease, proof); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadReturnedUncreatedWorker(budget.machine.dir, lease.Owner, lease.ContextID, lease.Binding.ProjectDir); err == nil {
+		t.Fatal("ordinary settlement substituted for a missing code-only audit")
+	}
+}
