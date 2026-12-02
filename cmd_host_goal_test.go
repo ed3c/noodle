@@ -352,7 +352,11 @@ func TestHostGoalRetiredSelectionRequiresDifferentOriginalOperation(t *testing.T
 	root, goal, template, binary := goalHostFixture(t)
 	f := &goalHostFixtureServer{blocked: map[string]bool{}}
 	launch := f.launch(t)
-	first, err := ensureFixtureGoalHost(t.Context(), root, goal, template, binary, "", launch)
+	firstOperation := filepath.Join(root, "first-operation.json")
+	if err := os.WriteFile(firstOperation, []byte(`{"new_host":"first original operation"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := ensureFixtureGoalHost(t.Context(), root, goal, template, binary, firstOperation, launch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,12 +373,28 @@ func TestHostGoalRetiredSelectionRequiresDifferentOriginalOperation(t *testing.T
 	if err = saveGoalHostSelection(selectionPath, selected); err != nil {
 		t.Fatal(err)
 	}
+	journalPath := filepath.Join(first.HostRoot, "empty-retirement.json")
+	missingIntent := filepath.Join(first.HostRoot, "empty-retirement-intent.json")
+	journal, err := json.Marshal(emptyHostRetirementJournal{Schema: 1, Phase: "retired",
+		Intent: loopruntime.SessionReadbackFileRef{Path: missingIntent, SHA256: hostDigest([]byte("unavailable original retirement intent"))}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimePath := filepath.Join(first.HostRoot, "openshell", "gateway.db")
+	historicalFiles := map[string][]byte{journalPath: journal, runtimePath: []byte("residual original runtime")}
+	for path, content := range historicalFiles {
+		if err := os.WriteFile(path, content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	before, err := os.ReadFile(selectionPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = ensureFixtureGoalHost(t.Context(), root, goal, "", binary, "", launch); err == nil || f.launches != 1 {
-		t.Fatalf("retired original selection recreated: launches=%d err=%v", f.launches, err)
+	for _, operation := range []string{"", firstOperation} {
+		if _, err = ensureFixtureGoalHost(t.Context(), root, goal, "", binary, operation, launch); err == nil || f.launches != 1 {
+			t.Fatalf("retired original selection recreated: operation=%q launches=%d err=%v", operation, f.launches, err)
+		}
 	}
 	if after, err := os.ReadFile(selectionPath); err != nil || !bytes.Equal(before, after) {
 		t.Fatal("refused retired selection changed", err)
@@ -383,15 +403,70 @@ func TestHostGoalRetiredSelectionRequiresDifferentOriginalOperation(t *testing.T
 	if err = os.WriteFile(operation, []byte(`{"new_host":"fresh original operation"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	next, err := ensureFixtureGoalHost(t.Context(), root, goal, template, binary, operation, launch)
-	if err != nil || next.Status != "ready" || next.HostRoot == first.HostRoot || f.launches != 2 {
+	newBinary := filepath.Join(root, "new-noodle")
+	if err = os.WriteFile(newBinary, []byte("newly installed fixture binary"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	next, err := ensureFixtureGoalHost(t.Context(), root, goal, template, newBinary, operation, launch)
+	if err != nil || next.Status != "ready" || next.HostRoot == first.HostRoot || next.Noodle.Path != newBinary || f.launches != 2 {
 		t.Fatalf("fresh operation did not select a new Host: %+v launches=%d err=%v", next, f.launches, err)
 	}
-	if _, err = loopruntime.ReadSessionReadbackFile(selectionPath, &selected); err != nil || len(selected.Previous) != 1 || selected.Previous[0].Root != first.HostRoot || selected.Previous[0].Phase != "retired" {
+	if _, err = loopruntime.ReadSessionReadbackFile(selectionPath, &selected); err != nil || len(selected.Previous) != 1 || selected.Previous[0].Root != first.HostRoot || selected.Previous[0].Phase != "retired" || selected.Previous[0].Noodle != first.Noodle {
 		t.Fatal("original retired selection history was lost", err)
 	}
-	if again, err := ensureFixtureGoalHost(t.Context(), root, goal, "", binary, operation, launch); err != nil || again.HostRoot != next.HostRoot || f.launches != 2 {
+	if again, err := ensureFixtureGoalHost(t.Context(), root, goal, "", newBinary, operation, launch); err != nil || again.HostRoot != next.HostRoot || again.Noodle != next.Noodle || f.launches != 2 {
 		t.Fatalf("same new operation replayed: %+v launches=%d err=%v", again, f.launches, err)
+	}
+	if _, err = ensureFixtureGoalHost(t.Context(), root, goal, "", newBinary, firstOperation, launch); err == nil || f.launches != 2 {
+		t.Fatalf("retired historical operation was replayed: launches=%d err=%v", f.launches, err)
+	}
+	for path, content := range historicalFiles {
+		if after, err := os.ReadFile(path); err != nil || !bytes.Equal(content, after) {
+			t.Fatalf("historical retirement data changed at %s: %v", path, err)
+		}
+	}
+}
+
+func TestHostGoalDistinctOperationDoesNotWaitForBoundUnknownCreation(t *testing.T) {
+	root, goal, template, binary := goalHostFixture(t)
+	firstOperation := filepath.Join(root, "first-operation.json")
+	newOperation := filepath.Join(root, "new-operation.json")
+	newBinary := filepath.Join(root, "new-noodle")
+	for path, content := range map[string]string{firstOperation: "first operation", newOperation: "new operation", newBinary: "new binary"} {
+		if err := os.WriteFile(path, []byte(content), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	firstLaunches := 0
+	firstLaunch := func(context.Context, string, string) error {
+		firstLaunches++
+		return errors.New("original startup response lost")
+	}
+	first, err := ensureFixtureGoalHost(t.Context(), root, goal, template, binary, firstOperation, firstLaunch)
+	if err == nil || first.Status != "unknown" || firstLaunches != 1 {
+		t.Fatalf("expected a bound unknown start: %+v, %v", first, err)
+	}
+	server := &goalHostFixtureServer{}
+	next, err := ensureFixtureGoalHost(t.Context(), root, goal, template, newBinary, newOperation, server.launch(t))
+	if err != nil || next.Status != "ready" || next.HostRoot == first.HostRoot || next.Noodle.Path != newBinary {
+		t.Fatalf("distinct operation depended on the old Host: %+v, %v", next, err)
+	}
+	again, err := ensureFixtureGoalHost(t.Context(), root, goal, "", newBinary, firstOperation, firstLaunch)
+	if err == nil || again.Status != "unknown" || again.HostRoot != first.HostRoot || firstLaunches != 1 {
+		t.Fatalf("unknown old operation changed or replayed: %+v, %v", again, err)
+	}
+	// The original process can report its already initiated startup later.
+	late := &goalHostFixtureServer{}
+	if err := late.launch(t)(t.Context(), binary, first.HostRoot); err != nil {
+		t.Fatal(err)
+	}
+	observed, err := ensureFixtureGoalHost(t.Context(), root, goal, "", newBinary, firstOperation, firstLaunch)
+	if err != nil || observed.Status != "ready" || observed.HostRoot != first.HostRoot || firstLaunches != 1 {
+		t.Fatalf("historical readback did not stay with its original Host: %+v, %v", observed, err)
+	}
+	ready, err := ensureFixtureGoalHost(t.Context(), root, goal, "", newBinary, newOperation, server.launch(t))
+	if err != nil || ready.HostRoot != next.HostRoot || server.launches != 1 {
+		t.Fatalf("fresh Host selection changed or replayed: %+v, %v", ready, err)
 	}
 }
 
@@ -404,6 +479,13 @@ func TestHostGoalUnknownCreationAndLegacyReadbackDoNotReplay(t *testing.T) {
 		if err == nil || result.Status != "unknown" || launches != 1 {
 			t.Fatalf("unknown creation replayed: %+v %v", result, err)
 		}
+	}
+	operation := filepath.Join(root, "different-operation.json")
+	if err := os.WriteFile(operation, []byte(`{"new_host":"distinct operation"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := ensureFixtureGoalHost(t.Context(), root, goal, template, binary, operation, launch); err == nil || result.Status != "refused" || launches != 1 {
+		t.Fatalf("different operation bypassed unresolved creation: %+v launches=%d err=%v", result, launches, err)
 	}
 	root, goal, template, binary = goalHostFixture(t)
 	f := &goalHostFixtureServer{blocked: map[string]bool{}, legacy: true}

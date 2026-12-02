@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/poteto/noodle/internal/admission"
@@ -79,20 +80,42 @@ func retireTaskControl(ctx context.Context, goalFile, taskFile, expected, toolPa
 		defer lock.Close()
 	}
 	selected, historical, err := readRetirementGoalSelection(root, goal, expected)
-	if err != nil || historical && apply || (selected.Phase != "ready" && selected.Phase != "retired") {
+	if err != nil || (selected.Phase != "ready" && selected.Phase != "retired") {
 		return result, errors.Join(errors.New("original task Goal selection differs"), err)
+	}
+	offline := selected.Phase == "retired" && retiredControlHost(selected.Root, expected)
+	terminalOnly := historical && !offline
+	if terminalOnly && apply {
+		return result, errors.New("original historical task control is read-only until the Host exit is proven")
 	}
 	openBudget := preparationBudget
 	if historical {
 		openBudget = existingRetirementBudget
 	}
 	result, err = retireTaskControlForSelection(ctx, selected, taskFile, expected,
-		loopruntime.SessionReadbackFileRef{Path: toolPath, SHA256: digest}, apply, historical, openBudget)
-	if err == nil && historical && result["status"] != "retired" {
+		loopruntime.SessionReadbackFileRef{Path: toolPath, SHA256: digest}, apply, terminalOnly, openBudget)
+	if err == nil && terminalOnly && result["status"] != "retired" {
 		result["status"], result["next"] = "refused", nil
 		return result, errors.New("historical task control does not have a terminal retirement readback")
 	}
 	return result, err
+}
+
+func retiredControlHost(root, instance string) bool {
+	if !validPoolID(instance) {
+		return false
+	}
+	pool, err := readHostPool(root)
+	generation := pool.Generations[instance]
+	if err != nil || pool.Active != "" || generation.ID != instance || generation.State != "exited" || generation.SourceService != nil {
+		return false
+	}
+	absent, err := generation.Process.GroupAbsent()
+	if err != nil || !absent {
+		return false
+	}
+	_, err = readResidentExitWitness(root, generation)
+	return err == nil
 }
 
 func retireTaskControlForSelection(ctx context.Context, selected goalHostSelection, taskFile, expected string,
@@ -161,8 +184,11 @@ func retireTaskControlForSelection(ctx context.Context, selected goalHostSelecti
 		return result, err
 	}
 	instance := pool.Active
+	offline := selected.Phase == "retired" && retiredControlHost(selected.Root, expected)
 	if fenced && (selected.Phase == "retired" || !apply && selected.Phase == "retiring") {
 		instance = saved.Instance
+	} else if offline {
+		instance = expected
 	}
 	generation, found := pool.Generations[instance]
 	if !found || instance == "" || expected != "" && instance != expected ||
@@ -197,7 +223,7 @@ func retireTaskControlForSelection(ctx context.Context, selected goalHostSelecti
 		"task_path": taskRef.Path, "task_sha256": taskRef.SHA256, "execution_binary": generation.Binary + "/" + generation.SHA}
 	held, err := budget.RetireTaskPreparation(control.Preparation, bindings, apply, func(held bool) error {
 		fresh, err := readHostPool(selected.Root)
-		if err != nil || fresh.Active != pool.Active {
+		if err != nil || fresh.Active != pool.Active || offline && !retiredControlHost(selected.Root, instance) {
 			return errors.Join(errors.New("original task control Host preparation changed"), err)
 		}
 		for _, owner := range fresh.Owners {
@@ -229,7 +255,7 @@ func retireTaskControlForSelection(ctx context.Context, selected goalHostSelecti
 		if err != nil {
 			return err
 		}
-		if !held && (present || !fenced) || !present && !fenced || held && selected.Phase != "ready" {
+		if !held && (present || !fenced) || !present && !fenced || held && selected.Phase != "ready" && !offline {
 			return errors.New("original task control lease or removal proof missing")
 		}
 		if held && present {
@@ -444,35 +470,43 @@ func readRetiringControlCheckout(ctx context.Context, control worktree.TaskContr
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
-	var listing struct {
-		Schema int `json:"schema"`
-		Items  []struct {
-			Branch   string `json:"branch"`
-			Worktree *struct {
-				Path string `json:"path"`
-				Main bool   `json:"main"`
-			} `json:"worktree"`
-		} `json:"items"`
+	if !present {
+		return false, verifyRemovedTaskControlCheckout(ctx, control)
 	}
-	cmd := exec.CommandContext(ctx, tool, "-C", control.Repository, "list", "--format", "json")
-	if raw, err := cmd.Output(); err != nil || json.Unmarshal(raw, &listing) != nil || listing.Schema != 2 || len(listing.Items) == 0 {
-		return false, errors.Join(errors.New("original Worktrunk inventory unavailable"), err)
+	// A single checkout observation avoids Worktrunk's repository-wide
+	// merge simulations. Git still supplies the duplicate registration check.
+	const template = `{{ {"path":worktree_path,"branch":branch,"primary":primary_worktree_path} | tojson }}`
+	var observed struct {
+		Name, Template, Result string
 	}
-	var matches int
-	for _, item := range listing.Items {
-		if item.Worktree == nil || item.Branch != control.Branch && item.Worktree.Path != control.ControlRoot {
-			continue
+	var checkout struct {
+		Path, Branch, Primary string
+	}
+	cmd := exec.CommandContext(ctx, tool, "-C", control.ControlRoot, "step", "eval", "--format", "json", template)
+	if raw, err := cmd.Output(); err != nil || json.Unmarshal(raw, &observed) != nil ||
+		observed.Name != "eval" || observed.Template != template || json.Unmarshal([]byte(observed.Result), &checkout) != nil ||
+		checkout.Path != control.ControlRoot || checkout.Branch != control.Branch ||
+		!filepath.IsAbs(checkout.Primary) || checkout.Primary == checkout.Path {
+		return false, errors.Join(errors.New("original Worktrunk path or branch readback unavailable"), err)
+	}
+	raw, err := retirementControlGit(ctx, control.Repository, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return false, err
+	}
+	matches := 0
+	for _, row := range strings.Split(string(raw), "\x00\x00") {
+		fields := strings.Split(row, "\x00")
+		hasPath := slices.Contains(fields, "worktree "+control.ControlRoot)
+		hasBranch := slices.Contains(fields, "branch "+branch)
+		if hasPath != hasBranch {
+			return false, errors.New("original checkout path or branch registration changed")
 		}
-		if item.Worktree.Main || item.Branch != control.Branch || item.Worktree.Path != control.ControlRoot {
-			return false, errors.New("original Worktrunk path or branch registration changed")
+		if hasPath {
+			matches++
 		}
-		matches++
 	}
-	if !present && matches == 0 {
-		return false, nil
-	}
-	if !present || matches != 1 {
-		return false, errors.New("original Worktrunk removal or checkout registration unresolved")
+	if matches != 1 {
+		return false, errors.New("original task checkout requires one Git registration")
 	}
 	if canonical, err := filepath.EvalSymlinks(control.ControlRoot); err != nil || canonical != control.ControlRoot {
 		return false, errors.Join(errors.New("original task control worktree path differs"), err)

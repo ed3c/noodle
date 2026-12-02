@@ -182,11 +182,16 @@ func readSettledCommit(ctx context.Context, proof admission.MachineReclamation) 
 
 func retirementGit(ctx context.Context, repository string, args ...string) *exec.Cmd {
 	command := exec.CommandContext(ctx, "git", append([]string{"--git-dir=" + repository}, args...)...)
+	command.Env = retirementGitEnvironment()
+	return command
+}
+
+func retirementGitEnvironment() []string {
+	var env []string
 	for _, entry := range os.Environ() {
 		if !strings.HasPrefix(entry, "GIT_") {
-			command.Env = append(command.Env, entry)
+			env = append(env, entry)
 		}
 	}
-	command.Env = append(command.Env, "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1")
-	return command
+	return append(env, "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1")
 }

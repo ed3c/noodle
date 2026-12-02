@@ -81,11 +81,11 @@ func matchesRetirementGoalSelection(original []byte, selectionPath string, selec
 
 func newHostCompletedRetirementCmd() *cobra.Command {
 	var goal, expected string
-	var apply, machine bool
+	var apply, machine, codeOnly bool
 	cmd := &cobra.Command{
 		Use: "retire-completed", Short: "Retire one settled original Goal Host and reclaim its runtime storage", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if machine && (goal != "" || expected != "" || apply) {
+			if machine && (goal != "" || expected != "" || apply || codeOnly) {
 				return errors.New("machine readback cannot select a Goal, Host instance or apply retirement")
 			}
 			if !machine && goal == "" {
@@ -114,7 +114,15 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, err := retireCompletedGoalHost(cmd.Context(), root, goal, expected, exe, apply, nativeEmptyHostRetirement())
+			var result map[string]any
+			if codeOnly {
+				result, err = retireCodeOnlyHost(cmd.Context(), root, goal, expected, exe, apply)
+				if err != nil {
+					result["error"] = err.Error()
+				}
+			} else {
+				result, err = retireCompletedGoalHost(cmd.Context(), root, goal, expected, exe, apply, nativeEmptyHostRetirement())
+			}
 			if encodeErr := json.NewEncoder(cmd.OutOrStdout()).Encode(result); encodeErr != nil {
 				return encodeErr
 			}
@@ -124,6 +132,7 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 	cmd.Flags().StringVar(&goal, "goal-file", "", "Original immutable Goal source")
 	cmd.Flags().StringVar(&expected, "expected-host-instance", "", "Original Host instance returned by readback")
 	cmd.Flags().BoolVar(&apply, "apply", false, "Reclaim only after original worker and resident settlement is proven")
+	cmd.Flags().BoolVar(&codeOnly, "code-only", false, "Retire an offline, never-created Worker once its original branch is retained and checkout removed")
 	cmd.Flags().BoolVar(&machine, "machine", false, "Read visible Noodle memory and original owner retirement eligibility without applying effects")
 	return cmd
 }
@@ -363,28 +372,4 @@ func reclaimCompletedHostRuntime(hostRoot, instance string, apply bool) (bool, e
 		return false, err
 	}
 	return reclaimCompletedHostRuntime(hostRoot, instance, false)
-}
-
-// The original Goal selection lock is already held by ensure. Readback can
-// verify completed retirement under that lock without taking it again.
-func requireCompletedHostRuntimeReleased(ctx context.Context, ownerRoot string, selected goalHostSelection, executable string) (map[string]any, error) {
-	var journal emptyHostRetirementJournal
-	_, err := loopruntime.ReadSessionReadbackFile(filepath.Join(selected.Root, "empty-retirement.json"), &journal)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	var intent emptyHostRetirementIntent
-	ref, intentErr := loopruntime.ReadSessionReadbackFile(journal.Intent.Path, &intent)
-	if err != nil || intentErr != nil || ref != journal.Intent || journal.Phase != "retired" || intent.Goal != selected.Goal || intent.Selected.Root != selected.Root {
-		return nil, errors.Join(errors.New("original Goal retirement proof is unavailable"), err, intentErr)
-	}
-	if intent.OwnersSHA == "" {
-		return nil, nil
-	}
-	report, err := retireCompletedGoalHost(ctx, ownerRoot, selected.Goal.Path, intent.Generation.ID, executable, false, nativeEmptyHostRetirement())
-	if err == nil && report["status"] == "retired" {
-		return nil, nil
-	}
-	next, _ := report["next"].(map[string]any)
-	return next, errors.Join(errors.New("original completed Host needs zero-occupancy readback before dispatch"), err)
 }
