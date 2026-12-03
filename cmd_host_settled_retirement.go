@@ -52,15 +52,18 @@ func checkSettledRetirementScope(owners map[string]hostTaskOwner, commits []stri
 	return nil
 }
 
+func sameRetirementGeneration(current, original hostGeneration) bool {
+	return current.ID == original.ID && current.Directory == original.Directory && current.Process == original.Process &&
+		current.Binary == original.Binary && current.SHA == original.SHA && current.Preparation != nil &&
+		original.Preparation != nil && *current.Preparation == *original.Preparation
+}
+
 // An interrupted controller can finish only the already-fenced lifetime.
 // This readback never calls the original Host.
 func readSettledRetirementExit(ctx context.Context, root string, pool hostPool, generation hostGeneration,
 	budget *admission.Budget, native emptyHostRetirementNative, intent emptyHostRetirementIntent,
 	journal emptyHostRetirementJournal) (map[string]string, []string, error) {
-	original := intent.Generation
-	if pool.Active != "" || generation.ID != original.ID || generation.Directory != original.Directory ||
-		generation.Process != original.Process || generation.Binary != original.Binary || generation.SHA != original.SHA ||
-		generation.Preparation == nil || original.Preparation == nil || *generation.Preparation != *original.Preparation {
+	if pool.Active != "" || !sameRetirementGeneration(generation, intent.Generation) {
 		return nil, nil, errors.New("original fenced Host generation changed")
 	}
 	if _, err := readResidentExitWitness(root, generation); err != nil {

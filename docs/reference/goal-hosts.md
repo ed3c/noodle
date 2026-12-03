@@ -22,10 +22,10 @@ noodle host ensure --goal-file /absolute/original/goal.json \
   --new-host --request-file /absolute/original/new-host-operation.json
 ```
 
-`--new-host` 與 `--request-file` 必須一起提供。CLI 保存原 operation 來源；重送相同 operation 讀回原選擇。
-新 operation 可在上一個已退役 Host 的 runtime 資料尚待回收時準備獨立 Host，並依新 Host 的資源政策入場。
-舊 runtime、Git 提交與回收結果仍由原 `host retire-completed` 核對及回收。
-尚未完成的 Host 建立不接受另一個新選擇。原 profile 讀回有效時，正常 `ensure` 可在原 Host 明確 blocked，或原程序及群組已確認不存在後，為後續新工作選擇替代 Host。
+`--new-host` 與 `--request-file` 必須一起提供。CLI 保存原 operation 來源。重送相同 operation 只讀回或續行原選擇。
+同一 Goal 的新 operation 可準備獨立 Host，並依新 Host 的資源政策入場。上一個 Host 正在退役時，CLI 核對本機保存的原退役紀錄與世代。原 Host 仍在等待退出、歸還租約或回收磁碟時，新 operation 也可派發。
+舊 runtime、Git 提交、租約與磁碟回收仍由原 `host retire-completed` 核對。退出或結算證據不足時，原退役保留待讀回狀態。
+如果上一個 Host 仍在建立中，原 operation 與資源預留的綁定完整時，明確指定的新 operation 可用獨立預留建立另一個 Host。缺少綁定證據時，CLI 保留原建立狀態。原 profile 讀回有效時，正常 `ensure` 可在原 Host 明確 blocked，或原程序及群組已確認不存在後，為後續新工作選擇替代 Host。
 此 selection 不遷移已綁定或執行中的 request。原 request、未知效果與 native execution custody 仍屬原 owner，需原讀回。
 
 ## Worker 名額與隔離

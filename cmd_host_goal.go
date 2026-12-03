@@ -311,7 +311,11 @@ func ensureGoalHost(ctx context.Context, root, goalFile, template, binary, newOp
 				preparing := selected.Phase == "materializing" || selected.Phase == "prepared" || selected.Phase == "starting"
 				boundPreparation := preparing && selected.Schema == 2 && selected.Operation != nil &&
 					selected.Preparation.ID != "" && selected.Preparation.SHA256 != ""
-				if selected.Phase != "ready" && selected.Phase != "retired" && !boundPreparation {
+				if selected.Phase == "retiring" {
+					if err := retiringGoalHandoff(root, selected); err != nil {
+						return fail(err)
+					}
+				} else if selected.Phase != "ready" && selected.Phase != "retired" && !boundPreparation {
 					return fail(errors.New("original Host creation is unresolved; new selection refused"))
 				}
 				// A distinct operation gets its own Host and admission. The
