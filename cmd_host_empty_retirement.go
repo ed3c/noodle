@@ -124,6 +124,8 @@ func sameEmptyRetirementSelection(before, current []byte) bool {
 		decoder.UseNumber()
 		err := decoder.Decode(&value)
 		delete(value, "phase")
+		// The enclosing Goal keeps its other Host generations independently.
+		delete(value, "previous")
 		return value, err
 	}
 	a, err := decode(before)
@@ -196,16 +198,6 @@ func saveEmptyRetirementGoalPhase(path string, original []byte, historicalRoot, 
 		current = previous[index]
 		row = nil
 		if err = json.Unmarshal(current, &row); err != nil {
-			return err
-		}
-		// A previously current preimage can also include older history. The
-		// successor retains those rows separately; this retirement owns one row.
-		var before map[string]json.RawMessage
-		if err = json.Unmarshal(original, &before); err != nil {
-			return err
-		}
-		delete(before, "previous")
-		if original, err = json.Marshal(before); err != nil {
 			return err
 		}
 	}

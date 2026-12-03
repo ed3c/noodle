@@ -942,12 +942,41 @@ func TestHostGoalDistinctOperationContinuesWhileOriginalRetires(t *testing.T) {
 }
 
 func TestHostGoalCanDispatchDuringOriginalExitWait(t *testing.T) {
+	t.Run("successor dispatch", func(t *testing.T) { testHostGoalExitWithRetiringSibling(t, true) })
+	t.Run("current closure", func(t *testing.T) { testHostGoalExitWithRetiringSibling(t, false) })
+}
+
+func testHostGoalExitWithRetiringSibling(t *testing.T, successor bool) {
+	t.Helper()
 	root, goal, template, binary := goalHostFixture(t)
 	owner, _, budget, host, native := emptyRetirementControllerFixtureAt(
 		t, "missing-witness", root, goal, template, binary, "",
 	)
 	head := settleRetirementFixtureWorker(t, host, budget)
 	native.expectedSettledCommit = head
+	goalRef, err := loopruntime.ReadSessionReadbackFile(goal, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selectionPath := goalSelectionPath(owner, goalRef)
+	readSelection := func() goalHostSelection {
+		t.Helper()
+		var selected goalHostSelection
+		if _, err := loopruntime.ReadSessionReadbackFile(selectionPath, &selected); err != nil {
+			t.Fatal(err)
+		}
+		return selected
+	}
+	selection := readSelection()
+	sibling := selection
+	sibling.Root, sibling.Phase = filepath.Join(owner, "h", "sibling"), "retiring"
+	if err := os.MkdirAll(sibling.Root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	selection.Previous = []goalHostSelection{sibling}
+	if err := saveGoalHostSelection(selectionPath, selection); err != nil {
+		t.Fatal(err)
+	}
 	operation := filepath.Join(root, "next-operation.json")
 	if err := os.WriteFile(operation, []byte("next independent operation"), 0600); err != nil {
 		t.Fatal(err)
@@ -983,13 +1012,49 @@ func TestHostGoalCanDispatchDuringOriginalExitWait(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("original retirement did not enter its exit wait")
 	}
-	server := &goalHostFixtureServer{}
-	admissionCtx, stop := context.WithTimeout(t.Context(), 3*time.Second)
-	defer stop()
-	next, err := ensureFixtureGoalHost(admissionCtx, owner, goal, template, binary, operation, server.launch(t))
-	if err != nil || next.Status != "ready" || next.HostRoot == host.controlRoot() || server.launches != 1 ||
-		budget.Snapshot().MachineCapacity.Leases != 1 {
-		t.Fatal("next operation depended on the original process exiting first", next, err)
+	finishSibling := func() {
+		t.Helper()
+		before, err := json.Marshal(sibling)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lockCtx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+		defer stop()
+		lock, err := lockfile.Acquire(lockCtx, selectionPath+".lock")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lock.Close()
+		if err = saveEmptyRetirementGoalPhase(selectionPath, before, sibling.Root, "retired"); err != nil {
+			t.Fatal("historical sibling retirement fixture failed", err)
+		}
+	}
+	finishSibling()
+	if successor {
+		server := &goalHostFixtureServer{}
+		admissionCtx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+		defer stop()
+		next, err := ensureFixtureGoalHost(admissionCtx, owner, goal, template, binary, operation, server.launch(t))
+		if err != nil || next.Status != "ready" || next.HostRoot == host.controlRoot() || server.launches != 1 ||
+			budget.Snapshot().MachineCapacity.Leases != 1 {
+			t.Fatal("next operation depended on the original process exiting first", next, err)
+		}
+	}
+	expected := readSelection()
+	if successor {
+		if len(expected.Previous) != 2 || expected.Previous[1].Root != host.controlRoot() {
+			t.Fatal("successor lost the original retirement selection", expected.Previous)
+		}
+		expected.Previous[1].Phase = "retired"
+	} else {
+		if len(expected.Previous) != 1 {
+			t.Fatal("current retirement lost its historical sibling", expected.Previous)
+		}
+		expected.Phase = "retired"
+	}
+	sibling.Phase = "retired"
+	if !reflect.DeepEqual(expected.Previous[0], sibling) {
+		t.Fatal("independent sibling did not preserve its own retirement", expected.Previous)
 	}
 	select {
 	case <-finished:
@@ -1008,5 +1073,8 @@ func TestHostGoalCanDispatchDuringOriginalExitWait(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("original retirement did not consume its final witness")
+	}
+	if after := readSelection(); !reflect.DeepEqual(after, expected) {
+		t.Fatal("original retirement changed another selection", after)
 	}
 }

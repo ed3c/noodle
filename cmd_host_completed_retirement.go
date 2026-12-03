@@ -102,6 +102,7 @@ func retiringGoalHandoff(ownerRoot string, selected goalHostSelection) error {
 		return errors.New("original retiring Goal preimage differs")
 	}
 	before.Phase = selected.Phase
+	before.Previous, selected.Previous = nil, nil
 	if !reflect.DeepEqual(before, selected) {
 		return errors.New("original retiring Goal selection changed")
 	}
