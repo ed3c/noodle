@@ -35,6 +35,7 @@ type offlineCodeTask struct {
 	Sources            map[string]loopruntime.SessionReadbackFileRef
 	PreviousSettlement *admission.MachineReclamation `json:",omitempty"`
 	NeverCreated       bool                          `json:",omitempty"`
+	CheckoutArchive    *offlineCodeCheckoutArchive   `json:",omitempty"`
 }
 
 type offlineCodePlan struct {
@@ -51,7 +52,7 @@ type offlineCodePlan struct {
 }
 
 func readOfflineCodePlan(ctx context.Context, selected goalHostSelection, generation hostGeneration, tool archive.FileRef,
-	external *hostOwnerBinding) (offlineCodePlan, error) {
+	external *hostOwnerBinding, inventories map[string]archive.FileRef) (offlineCodePlan, error) {
 	root := selected.Root
 	plan := offlineCodePlan{Schema: 1, Root: root, Instance: generation.ID, Goal: selected.Goal, Profile: selected.Profile, Template: selected.Template, Tool: tool}
 	if generation.Preparation == nil || generation.Process.PID <= 0 || generation.Process.SessionID != generation.ID ||
@@ -118,12 +119,13 @@ func readOfflineCodePlan(ctx context.Context, selected goalHostSelection, genera
 		keys = append(keys, key)
 	}
 	slices.Sort(keys)
+	usedInventories := 0
 	for _, key := range keys {
 		var native *hostOwnerBinding
 		if external != nil && external.Original.RequestID == key {
 			native = external
 		}
-		task, taskErr := readOfflineCodeTask(ctx, machine, selected, generation, pool.Owners[key], key, tool, native)
+		task, taskErr := readOfflineCodeTask(ctx, machine, selected, generation, pool.Owners[key], key, tool, native, inventories)
 		if taskErr != nil {
 			return plan, fmt.Errorf("original offline context %s: %w", key, taskErr)
 		}
@@ -139,7 +141,13 @@ func readOfflineCodePlan(ctx context.Context, selected goalHostSelection, genera
 		if !task.NeverCreated {
 			sessions = append(sessions, task.Session)
 		}
+		if task.CheckoutArchive != nil {
+			usedInventories++
+		}
 		plan.Tasks = append(plan.Tasks, task)
+	}
+	if usedInventories != len(inventories) {
+		return plan, errors.New("offline Test Manager inventory does not name exactly the held original checkouts")
 	}
 	if err := loopruntime.VerifyOfflineCodeOnlySessions(profile, custody, sessions); err != nil {
 		return plan, err
@@ -199,7 +207,7 @@ func verifyOfflineCodeReturnedQuota(plan offlineCodePlan, raw []byte) error {
 }
 
 func readOfflineCodeTask(ctx context.Context, machine string, selected goalHostSelection, generation hostGeneration, owner hostTaskOwner, key string,
-	tool archive.FileRef, native *hostOwnerBinding) (offlineCodeTask, error) {
+	tool archive.FileRef, native *hostOwnerBinding, inventories map[string]archive.FileRef) (offlineCodeTask, error) {
 	var task offlineCodeTask
 	current := owner.Current
 	if owner.MaintenanceHold != "" || owner.Original.HoldHostRetirement || current.HoldHostRetirement ||
@@ -316,6 +324,22 @@ func readOfflineCodeTask(ctx context.Context, machine string, selected goalHostS
 		}
 	}
 	checkout, err := readCodeOnlyCheckoutStatus(ctx, binding, task.Control, task.SavedHead, true)
+	var hold *offlineCodeTestNamespaceHold
+	if errors.As(err, &hold) {
+		hold.ContextID, hold.OriginalRequest = task.Lease.ContextID, native.Request
+		if inventory, ok := inventories[hold.Repository]; ok {
+			checkout, err = readCodeOnlyCheckoutWithTestNamespace(ctx, binding, task.Control, task.SavedHead, true, true)
+			if err == nil && !checkout {
+				err = errors.New("original offline Test namespace checkout disappeared")
+			}
+			if err == nil && task.PreviousSettlement != nil {
+				err = errors.New("original previously archived worktree unexpectedly exists")
+			}
+			if err == nil {
+				task.CheckoutArchive, err = readOfflineCheckoutArchive(ctx, task, tool, inventory, preparation.Source, generation.ID, hold.Namespace)
+			}
+		}
+	}
 	if err != nil {
 		return task, err
 	}

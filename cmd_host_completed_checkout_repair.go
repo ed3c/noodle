@@ -30,11 +30,13 @@ type legacyCompletedCheckout struct {
 	runtime    string
 	app        *worktree.App
 	policy     archive.FileRef
+	pinnedTool *archive.FileRef
+	orderID    string
 	checkout   loop.CompletedCheckoutRepair
 	sources    map[string]loopruntime.SessionReadbackFileRef
 }
 
-func readLegacyCompletedCheckout(ctx context.Context, project, requestFile, instance string) (legacyCompletedCheckout, error) {
+func readLegacyCompletedCheckout(ctx context.Context, project, requestFile, instance string, tool archive.FileRef) (legacyCompletedCheckout, error) {
 	var result legacyCompletedCheckout
 	if !validPoolID(instance) {
 		return result, errors.New("original cleanup instance must be explicit")
@@ -120,13 +122,13 @@ func readLegacyCompletedCheckout(ctx context.Context, project, requestFile, inst
 	if json.Unmarshal([]byte(bindings["planned_roots"]), &roots) != nil || len(roots) < 4 || roots[3] != storage {
 		return result, errors.New("original task preparation archive storage differs")
 	}
-	policy, err := exitedArchivePolicy(bindings, roots)
+	policy, err := exitedArchivePolicyWithWorktrunk(bindings, roots, &tool)
 	if err != nil {
 		return result, err
 	}
 	arch, err := archive.LoadConfig(policy.Path)
-	if err != nil || arch.Worktrunk != nil {
-		return result, errors.Join(errors.New("repair requires an original policy without a Worktrunk pin"), err)
+	if err != nil {
+		return result, err
 	}
 	e, err := execution.New(project, completedRepairEnvironment(entry.ContextInputs.Home))
 	if err != nil {
@@ -151,7 +153,9 @@ func readLegacyCompletedCheckout(ctx context.Context, project, requestFile, inst
 	for role, ref := range checkout.Sources {
 		sources[role] = ref
 	}
-	return legacyCompletedCheckout{owner, g, kernel, runtime, app, policy, checkout, sources}, loopruntime.VerifySessionReadbackFiles(sources)
+	return legacyCompletedCheckout{owner: owner, generation: g, kernel: kernel, runtime: runtime, app: app,
+		policy: policy, pinnedTool: arch.Worktrunk, orderID: cfg.Runtime.AdmittedOrders[0], checkout: checkout,
+		sources: sources}, loopruntime.VerifySessionReadbackFiles(sources)
 }
 
 func completedRepairEnvironment(home string) []string {
@@ -180,7 +184,7 @@ type originalCompletedCleanup struct {
 	Next map[string]json.RawMessage `json:"next"`
 }
 
-func (r legacyCompletedCheckout) originalCleanup(ctx context.Context) (originalCompletedCleanup, error) {
+func (r legacyCompletedCheckout) originalCleanup(ctx context.Context, verifiedNamespace string) (originalCompletedCleanup, error) {
 	var observed originalCompletedCleanup
 	binary := r.owner.ExecutionBinary
 	sources := map[string]loopruntime.SessionReadbackFileRef{"original_request": r.owner.Request, "execution_binary": binary}
@@ -198,6 +202,10 @@ func (r legacyCompletedCheckout) originalCleanup(ctx context.Context) (originalC
 	if err := json.Unmarshal(raw, &observed); err != nil || ctx.Err() != nil {
 		observed.Status = "unknown_effect"
 		return observed, errors.Join(errors.New("original cleanup CLI output unavailable"), runErr, err, ctx.Err())
+	}
+	if verifiedNamespace != "" && reflect.DeepEqual(observed.hostReceipt, original) &&
+		observed.Status == "unknown_effect" && observed.Next == nil && verifiedTestNamespaceHold(runErr, observed.Error, r.orderID, verifiedNamespace) {
+		return observed, loopruntime.VerifySessionReadbackFiles(sources)
 	}
 	if runErr != nil || observed.Status != "eligible" || observed.Error != "" ||
 		!reflect.DeepEqual(observed.hostReceipt, original) {
@@ -218,7 +226,13 @@ func (r legacyCompletedCheckout) originalCleanup(ctx context.Context) (originalC
 	return observed, loopruntime.VerifySessionReadbackFiles(sources)
 }
 
-func (r legacyCompletedCheckout) archiveReadback() (*archive.CheckoutReclamationEvidence, error) {
+func verifiedTestNamespaceHold(runErr error, message, order, namespace string) bool {
+	var failure *exec.ExitError
+	return errors.As(runErr, &failure) && failure.ExitCode() == 1 && order != "" &&
+		message == fmt.Sprintf("completed checkout %s remains held: foreign Test namespace HOLD; original owner inventory required: %s (<nil>)", order, namespace)
+}
+
+func (r legacyCompletedCheckout) archiveReadback(inventory archive.FileRef) (*archive.CheckoutReclamationEvidence, error) {
 	logical := worktree.WorktreePath(r.app.Root, r.checkout.Name)
 	packet, err := archive.ReadCheckoutPacket(r.policy, r.checkout.Operation)
 	if os.IsNotExist(err) {
@@ -229,6 +243,9 @@ func (r legacyCompletedCheckout) archiveReadback() (*archive.CheckoutReclamation
 	}
 	if err != nil {
 		return nil, err
+	}
+	if inventory != (archive.FileRef{}) && packet.Request.Inventory != inventory {
+		return nil, errors.New("original checkout preservation Test Manager inventory differs")
 	}
 	parent, err := filepath.EvalSymlinks(filepath.Dir(logical))
 	if err != nil || packet.Source.Path != filepath.Join(parent, r.checkout.Name) ||
@@ -258,11 +275,17 @@ func (r legacyCompletedCheckout) unreservedCheckout(ctx context.Context) (archiv
 	return identity, err
 }
 
-func repairLegacyCompletedCheckout(ctx context.Context, project, requestFile, instance string, tool archive.FileRef, apply bool) (map[string]any, error) {
+func repairLegacyCompletedCheckout(ctx context.Context, project, requestFile, instance string, tool, inventory archive.FileRef, apply bool) (map[string]any, error) {
 	result := map[string]any{"schema": 1, "owner": "noodle.swap-manager", "status": "refused", "effects": []string{}}
-	repair, err := readLegacyCompletedCheckout(ctx, project, requestFile, instance)
+	repair, err := readLegacyCompletedCheckout(ctx, project, requestFile, instance, tool)
 	if err != nil {
 		return result, err
+	}
+	if repair.pinnedTool != nil && (inventory == (archive.FileRef{}) || *repair.pinnedTool != tool) {
+		return result, errors.New("repair must preserve the original Worktrunk pin")
+	}
+	if inventory != (archive.FileRef{}) {
+		result["test_inventory"] = inventory
 	}
 	result["request"], result["host_root"], result["host_instance_id"] = repair.owner.Request, repair.owner.HostRoot, instance
 	result["context_id"] = repair.owner.Current.ContextID
@@ -271,15 +294,15 @@ func repairLegacyCompletedCheckout(ctx context.Context, project, requestFile, in
 		"tree": repair.checkout.Expected.Tree}
 
 	var observed originalCompletedCleanup
-	observe := func(source legacyCompletedCheckout) error {
+	observe := func(source legacyCompletedCheckout, verifiedNamespace string) error {
 		var err error
-		observed, err = source.originalCleanup(ctx)
+		observed, err = source.originalCleanup(ctx, verifiedNamespace)
 		if err != nil && observed.Status == "unknown_effect" {
 			result["status"] = "unknown_effect"
 		}
 		return err
 	}
-	archiveEvidence, err := repair.archiveReadback()
+	archiveEvidence, err := repair.archiveReadback(inventory)
 	if err != nil {
 		return result, err
 	}
@@ -289,27 +312,42 @@ func repairLegacyCompletedCheckout(ctx context.Context, project, requestFile, in
 		return result, nil
 	}
 	if archiveEvidence != nil {
-		if err = observe(repair); err != nil {
+		if err = observe(repair, ""); err != nil {
 			return result, err
 		}
 		return finish(archiveEvidence)
 	}
 
-	if err = worktree.PreflightLegacyWorktrunkRemoval(ctx, tool, project, repair.app.Execution.Environ()); err != nil {
+	preflight := worktree.PreflightLegacyWorktrunkRemoval
+	if repair.pinnedTool != nil {
+		preflight = worktree.PreflightWorktrunkRemoval
+	}
+	if err = preflight(ctx, tool, project, repair.app.Execution.Environ()); err != nil {
 		return result, err
 	}
 	identity, err := repair.unreservedCheckout(ctx)
 	if err != nil {
 		return result, err
 	}
+	verifiedNamespace := ""
+	if inventory != (archive.FileRef{}) {
+		if err = repair.app.CheckCompletedCheckoutInventory(ctx, repair.checkout.Name, repair.checkout.Expected, repair.policy, inventory); err != nil {
+			return result, err
+		}
+		verifiedNamespace = filepath.Join(identity.Registration, "soodles-test-requests.noindex")
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return result, err
 	}
+	argv := []string{executable, "--project-dir", project, "host", "cleanup",
+		"--request-file", repair.owner.Request.Path, "--instance-id", instance, "--repair-completed-checkout",
+		"--worktrunk", tool.Path, "--worktrunk-sha256", tool.SHA256}
+	if inventory != (archive.FileRef{}) {
+		argv = append(argv, "--test-inventory", inventory.Path, "--test-inventory-sha256", inventory.SHA256)
+	}
 	next := map[string]any{"owner": "noodle.swap-manager", "operation": "repair_completed_checkout",
-		"argv": []string{executable, "--project-dir", project, "host", "cleanup",
-			"--request-file", repair.owner.Request.Path, "--instance-id", instance, "--repair-completed-checkout",
-			"--worktrunk", tool.Path, "--worktrunk-sha256", tool.SHA256, "--apply"}}
+		"argv": append(append([]string(nil), argv...), "--apply")}
 	pausePath := filepath.Join(repair.runtime, "completed-checkout-repair-pause.json")
 	if !apply {
 		if _, err := os.Lstat(pausePath); err == nil {
@@ -324,7 +362,7 @@ func repairLegacyCompletedCheckout(ctx context.Context, project, requestFile, in
 		} else if !os.IsNotExist(err) {
 			return result, err
 		}
-		if err = observe(repair); err != nil {
+		if err = observe(repair, verifiedNamespace); err != nil {
 			return result, err
 		}
 		result["status"], result["next"] = "eligible", next
@@ -350,12 +388,12 @@ func repairLegacyCompletedCheckout(ctx context.Context, project, requestFile, in
 		return result, nil
 	}
 
-	fresh, err := readLegacyCompletedCheckout(ctx, project, requestFile, instance)
+	fresh, err := readLegacyCompletedCheckout(ctx, project, requestFile, instance, tool)
 	if err != nil || !reflect.DeepEqual(repair.checkout, fresh.checkout) ||
 		!reflect.DeepEqual(repair.sources, fresh.sources) || !repair.kernel.SameGeneration(fresh.kernel) {
 		return result, errors.Join(errors.New("original checkout or Host sources changed at pause"), err)
 	}
-	if err = observe(fresh); err != nil {
+	if err = observe(fresh, verifiedNamespace); err != nil {
 		return result, err
 	}
 
@@ -379,15 +417,31 @@ func repairLegacyCompletedCheckout(ctx context.Context, project, requestFile, in
 	}
 
 	result["status"] = "unknown_effect"
-	if err = fresh.app.ReclaimLegacyArchiveCheckout(ctx, fresh.checkout.Name, fresh.checkout.Operation,
-		fresh.checkout.Expected, fresh.policy, identity, tool); err != nil {
+	if inventory == (archive.FileRef{}) {
+		err = fresh.app.ReclaimLegacyArchiveCheckout(ctx, fresh.checkout.Name, fresh.checkout.Operation,
+			fresh.checkout.Expected, fresh.policy, identity, tool)
+	} else {
+		var legacyTool *archive.FileRef
+		if fresh.pinnedTool == nil {
+			legacyTool = &tool
+		}
+		err = fresh.app.ReclaimCompletedCheckoutWithInventory(ctx, fresh.checkout.Name, fresh.checkout.Operation,
+			fresh.checkout.Expected, fresh.policy, inventory, identity, legacyTool, nil)
+	}
+	if err != nil {
 		return result, err
 	}
-	archiveEvidence, err = fresh.archiveReadback()
+	archiveEvidence, err = fresh.archiveReadback(inventory)
 	if err != nil || archiveEvidence == nil {
 		return result, errors.Join(errors.New("original checkout reclamation readback unavailable"), err)
 	}
 	result["effects"] = []string{"original_completed_checkout_reclaimed"}
+	if inventory != (archive.FileRef{}) {
+		// The original release is qualified separately after the native locks close.
+		result["status"], result["archive"] = "checkout_reclaimed", archiveEvidence
+		result["next"] = map[string]any{"owner": "noodle.swap-manager", "operation": "repair_completed_checkout_readback", "argv": argv}
+		return result, nil
+	}
 	return finish(archiveEvidence)
 }
 

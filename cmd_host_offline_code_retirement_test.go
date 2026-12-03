@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -33,6 +34,158 @@ func TestOfflineCodeOnlyExternalRequestFlagsRequireExactFileRef(t *testing.T) {
 		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "original native request requires an exact absolute FileRef") {
 			t.Fatalf("args %v: %v", args, err)
 		}
+	}
+}
+
+func TestOfflineCodeOnlyTestInventoryFlagsAndSavedPlan(t *testing.T) {
+	const path = "/fixture/test-preservation.json"
+	digest := strings.Repeat("a", 64)
+	prefix := []string{"--goal-file", "/fixture/goal", "--expected-host-instance", strings.Repeat("b", 32), "--code-only", "--offline"}
+	for _, args := range [][]string{
+		append(slices.Clone(prefix), "--test-inventory", path),
+		append(slices.Clone(prefix), "--test-inventory-sha256", digest),
+		append(slices.Clone(prefix), "--test-inventory", "relative.json", "--test-inventory-sha256", digest),
+		append(slices.Clone(prefix[:len(prefix)-1]), "--test-inventory", path, "--test-inventory-sha256", digest),
+	} {
+		cmd := newHostCompletedRetirementCmd()
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "offline code-only Test Manager inventory") {
+			t.Fatalf("args %v: %v", args, err)
+		}
+	}
+	first := archive.FileRef{Path: path, SHA256: digest}
+	second := archive.FileRef{Path: "/fixture/another-test-preservation.json", SHA256: strings.Repeat("c", 64)}
+	plan := offlineCodePlan{Tasks: []offlineCodeTask{
+		{CheckoutArchive: &offlineCodeCheckoutArchive{Inventory: first}},
+		{CheckoutArchive: &offlineCodeCheckoutArchive{Inventory: second}},
+		{},
+	}}
+	if !sameOfflineInventoryRefs(plan, []archive.FileRef{second, first}) {
+		t.Fatal("saved plan does not recognize its original inventories")
+	}
+	for _, refs := range [][]archive.FileRef{{first}, {first, first}, {first, {Path: second.Path, SHA256: first.SHA256}}} {
+		if sameOfflineInventoryRefs(plan, refs) {
+			t.Fatalf("saved plan accepted changed Test inventory refs: %v", refs)
+		}
+	}
+}
+
+func TestOfflineCodeOnlyReclaimsAndResumesSignedTestNamespaceArchive(t *testing.T) {
+	tool := os.Getenv("NOODLE_TEST_WORKTRUNK")
+	if runtime.GOOS != "darwin" || tool == "" {
+		t.Skip("original archive metadata and pinned Worktrunk are required")
+	}
+	dir := canonicalRetirementTemp(t)
+	repo := filepath.Join(dir, "repo")
+	if err := os.Mkdir(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := codeOnlyGit(t.Context(), repo, args...)
+		if err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-q", "-b", "main")
+	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "preserve original code")
+	checkout := worktree.WorktreePath(repo, "worker")
+	task := offlineCodeTask{SavedHead: git("rev-parse", "HEAD"), Control: worktree.TaskControl{Repository: repo, ControlRoot: repo},
+		Lease: admission.MachineSessionLease{ContextID: strings.Repeat("a", 32),
+			Binding: &admission.MachineSessionBinding{ProjectDir: repo, WorktreePath: checkout}}}
+	app, err := offlineCheckoutArchiveOwner(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.Quiet = true
+	if err = app.Create("worker"); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := app.ReadCheckoutIdentity(checkout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	namespace := filepath.Join(identity.Registration, "soodles-test-requests.noindex")
+	if err = os.Mkdir(namespace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var hold *offlineCodeTestNamespaceHold
+	if _, err = readCodeOnlyCheckoutStatus(t.Context(), *task.Lease.Binding, task.Control, task.SavedHead, true); !errors.As(err, &hold) ||
+		hold.Repository != checkout || hold.Namespace != namespace {
+		t.Fatalf("original checkout did not report its exact Test namespace HOLD: %+v %v", hold, err)
+	}
+
+	fileRef := func(path string) archive.FileRef {
+		t.Helper()
+		ref, err := loopruntime.ReadSessionReadbackFile(path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return archive.FileRef(ref)
+	}
+	codecPath, err := exec.LookPath("zstd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	codecPath, err = filepath.EvalSymlinks(codecPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolDigest, err := archive.FileHash(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolRef, codec := archive.FileRef{Path: tool, SHA256: toolDigest}, fileRef(codecPath)
+	config := archive.Config{Roots: []string{filepath.Dir(checkout)}, ArchiveRoot: filepath.Join(dir, "archive"),
+		BlobRoot: filepath.Join(dir, "blobs"), StateDir: filepath.Join(dir, "owner"), Codec: codec.Path, Worktrunk: &toolRef,
+		MaxItems: 1, ItemTimeoutSeconds: 30}
+	for _, path := range []string{config.ArchiveRoot, config.BlobRoot, config.StateDir} {
+		if err = os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = os.WriteFile(filepath.Join(config.StateDir, "owner.key"), []byte(strings.Repeat("k", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := writeSelectedCodeFile(filepath.Join(dir, "policy.json"), config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inventory := archive.TestInventory{Owner: "test-manager", Status: "observed", Namespace: namespace,
+		NamespaceObservation: "observed_empty", Disposition: "PRESERVE", Next: json.RawMessage("null")}
+	inventory.Origin.Repository, inventory.Origin.GitDir, inventory.Origin.CommonDir = checkout, identity.Registration, identity.Repo
+	for _, path := range []string{filepath.Join(checkout, ".git"), filepath.Join(identity.Registration, "gitdir"), filepath.Join(identity.Registration, "commondir")} {
+		inventory.Origin.BindingFiles = append(inventory.Origin.BindingFiles, fileRef(path))
+	}
+	inv, err := writeSelectedCodeFile(filepath.Join(dir, "test-inventory.json"), inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prep := admission.PreparationSource{Bindings: map[string]string{"archive": policy.Path + "/" + policy.SHA256,
+		"codec": codec.Path + "/" + codec.SHA256, "planned_roots": "[]"}}
+	task.CheckoutArchive, err = readOfflineCheckoutArchive(t.Context(), task, toolRef, archive.FileRef(inv), prep, "original-host", namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := writeSelectedCodeFile(filepath.Join(dir, "offline-code-only-intent.json"), map[string]string{"plan": "original"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var confirmations int
+	first, err := reclaimOfflineCodeCheckout(t.Context(), intent, toolRef, dir, task, offlineCodeStoragePending, func() error {
+		confirmations++
+		return nil
+	})
+	if err != nil || confirmations != 2 {
+		t.Fatalf("original archive reclamation did not recheck the offline guard: %d %v", confirmations, err)
+	}
+	readback, err := reclaimOfflineCodeCheckout(t.Context(), intent, toolRef, dir, task, offlineCodeStorageAbsent, nil)
+	if err != nil || readback != first {
+		t.Fatalf("signed Test namespace checkout did not resume without another effect: %+v %v", readback, err)
+	}
+	if head := git("rev-parse", "refs/heads/worker"); head != task.SavedHead {
+		t.Fatalf("original branch changed: %s", head)
 	}
 }
 

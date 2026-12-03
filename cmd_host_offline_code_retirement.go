@@ -25,7 +25,7 @@ func validOfflineRetirementDigest(value string) bool {
 }
 
 func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance, executable string, tool *archive.FileRef,
-	request *loopruntime.SessionReadbackFileRef, apply bool, expectedPlan string) (map[string]any, error) {
+	request *loopruntime.SessionReadbackFileRef, inventories []archive.FileRef, apply bool, expectedPlan string) (map[string]any, error) {
 	result := map[string]any{"schema": 1, "owner": "noodle.swap-manager", "status": "refused", "effects": []string{}}
 	if tool == nil {
 		return result, errors.New("offline code-only retirement needs the original Worktrunk executable")
@@ -73,14 +73,25 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 	intent, err := loopruntime.ReadSessionReadbackFile(intentPath, &plan)
 	saved := err == nil
 	if os.IsNotExist(err) && selected.Phase == "ready" && pool.Active == instance {
-		plan, err = readOfflineCodePlan(ctx, selected, generation, *tool, external)
+		var byCheckout map[string]archive.FileRef
+		byCheckout, err = readOfflineInventoryRefs(inventories)
+		if err == nil {
+			plan, err = readOfflineCodePlan(ctx, selected, generation, *tool, external, byCheckout)
+		}
 	} else if saved && (plan.Schema != 1 || plan.Root != root || plan.Instance != instance || plan.Goal != goal ||
 		plan.Profile != selected.Profile || plan.Template != selected.Template || plan.Tool != *tool || generation.Preparation == nil ||
 		plan.Preparation != *generation.Preparation || len(plan.Tasks) == 0) {
 		err = errors.New("saved offline plan differs from the original Host")
 	}
 	if err != nil {
+		var hold *offlineCodeTestNamespaceHold
+		if errors.As(err, &hold) && hold.OriginalRequest.Path != "" {
+			result["status"], result["test_namespace"] = "test_namespace_hold", hold
+		}
 		return result, err
+	}
+	if saved && len(inventories) != 0 && !sameOfflineInventoryRefs(plan, inventories) {
+		return result, errors.New("offline Test Manager inventory changed from the original saved plan")
 	}
 	if external != nil && !offlineCodePlanContainsRequest(plan, *external) {
 		return result, errors.New("original external native admission is outside the saved offline plan")
@@ -97,6 +108,9 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 		"--code-only", "--offline", "--worktrunk", tool.Path, "--worktrunk-sha256", tool.SHA256}
 	if request != nil {
 		argv = append(argv, "--offline-request-file", request.Path, "--offline-request-sha256", request.SHA256)
+	}
+	for _, inventory := range inventories {
+		argv = append(argv, "--test-inventory", inventory.Path, "--test-inventory-sha256", inventory.SHA256)
 	}
 	result["plan_sha256"] = digest
 	commits := make([]string, 0, len(plan.Tasks))
@@ -371,14 +385,23 @@ func reclaimOfflineCodeCheckout(ctx context.Context, intent loopruntime.SessionR
 	}
 	// The original branch remains available before and after Worktrunk. Nothing
 	// removes an uncommitted, locked or foreign checkout.
-	present, err := readCodeOnlyCheckoutStatus(ctx, binding, task.Control, head, true)
+	present, err := readCodeOnlyCheckoutWithTestNamespace(ctx, binding, task.Control, head, true, task.CheckoutArchive != nil)
 	if err != nil {
 		return loopruntime.SessionReadbackFileRef{}, err
 	}
 	if storagePhase != offlineCodeStoragePending && present {
 		return loopruntime.SessionReadbackFileRef{}, errors.New("original offline checkout is present after VM removal")
 	}
-	if present {
+	var preservation *archive.CheckoutReclamationEvidence
+	if task.CheckoutArchive != nil {
+		preservation, err = reclaimOfflineCheckoutArchive(ctx, task, tool, present, storagePhase, verify)
+		if err != nil {
+			return loopruntime.SessionReadbackFileRef{}, err
+		}
+		if present, err = readCodeOnlyCheckoutStatus(ctx, binding, task.Control, head, true); err != nil || present {
+			return loopruntime.SessionReadbackFileRef{}, errors.Join(errors.New("original offline preserved checkout is not absent"), err)
+		}
+	} else if present {
 		ref, err := hostReadbackBinaryRef(tool.Path)
 		if err != nil || ref != loopruntime.SessionReadbackFileRef(tool) {
 			return loopruntime.SessionReadbackFileRef{}, errors.Join(errors.New("original Worktrunk executable changed"), err)
@@ -418,7 +441,8 @@ func reclaimOfflineCodeCheckout(ctx context.Context, intent loopruntime.SessionR
 		Binding                    admission.MachineSessionBinding
 		Repository, Branch, Commit string
 		CheckoutAbsent             bool
-	}{intent, binding, task.Control.Repository, "refs/heads/" + filepath.Base(binding.WorktreePath), head, true}
+		TestNamespaceArchive       *archive.CheckoutReclamationEvidence `json:",omitempty"`
+	}{intent, binding, task.Control.Repository, "refs/heads/" + filepath.Base(binding.WorktreePath), head, true, preservation}
 	return offlineCodeEffectReceipt(path, value, storagePhase == offlineCodeStoragePending)
 }
 

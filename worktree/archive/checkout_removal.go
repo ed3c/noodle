@@ -32,6 +32,20 @@ type CheckoutReclamationEvidence struct {
 	VerificationRelease FileRef          `json:"verification_release"`
 }
 
+// VerifyCheckoutInventory qualifies the Test Owner evidence against the exact Git registration.
+func VerifyCheckoutInventory(r CheckoutRequest) error {
+	c, err := checkoutConfig(r)
+	if err != nil {
+		return err
+	}
+	source, err := inspectCheckout(c, r)
+	if err != nil {
+		return err
+	}
+	_, err = checkInventory(r, source)
+	return err
+}
+
 // ReadCheckoutReclamation is stricter than removal readiness. Capacity cannot
 // settle until the original verified restoration copy was also released.
 func ReadCheckoutReclamation(p CheckoutPacket) (CheckoutReclamationEvidence, error) {
