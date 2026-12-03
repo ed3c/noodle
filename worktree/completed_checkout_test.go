@@ -3,6 +3,7 @@ package worktree
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -302,6 +303,125 @@ func TestCompletedCheckoutUsesPinnedWorktrunk(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(destination, "checkout", ".agents/hooks/evidence")); err != nil ||
 		string(data) != "original hook data\n" {
 		t.Fatalf("restored original target data differs: %q %v", data, err)
+	}
+}
+
+func TestCompletedCheckoutRestoresOriginalTestInventory(t *testing.T) {
+	tool := os.Getenv("NOODLE_TEST_WORKTRUNK")
+	if tool == "" {
+		t.Skip("set NOODLE_TEST_WORKTRUNK to the pinned Worktrunk executable")
+	}
+	hash, err := archive.FileHash(tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, policy := completedCheckoutFixture(t)
+	cfg, err := archive.LoadConfig(policy.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Worktrunk = &archive.FileRef{Path: tool, SHA256: hash}
+	write := func(path string, data []byte) archive.FileRef {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		digest, err := archive.FileHash(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return archive.FileRef{Path: path, SHA256: digest}
+	}
+	encode := func(value any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	policy = write(policy.Path, encode(cfg))
+	const name = "retained-candidate"
+	const operation = "completed-with-test-inventory"
+	checkout := WorktreePath(app.Root, name)
+	identity, err := app.ReadCheckoutIdentity(checkout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := completedCheckoutCandidate(t, app)
+	ns := filepath.Join(identity.Registration, "soodles-test-requests.noindex")
+	request := strings.Repeat("b", 64)
+	if err = os.MkdirAll(filepath.Join(ns, request), 0700); err != nil {
+		t.Fatal(err)
+	}
+	receiptBytes := []byte(`{"original":"test result"}`)
+	receipt := write(filepath.Join(ns, request, "receipt.json"), receiptBytes)
+	inv := archive.TestInventory{Owner: "test-manager", Status: "observed", Namespace: ns,
+		NamespaceObservation: "observed_present", Disposition: "PRESERVE", Next: json.RawMessage("null"),
+		Files: []archive.FileRef{receipt}, Requests: []archive.TestRequestDisposition{{
+			RequestID: request, State: "completed", Disposition: "PRESERVE", Receipt: &receipt,
+		}}}
+	inv.Origin.Repository, inv.Origin.GitDir, inv.Origin.CommonDir = checkout, identity.Registration, identity.Repo
+	for _, path := range []string{filepath.Join(checkout, ".git"), filepath.Join(identity.Registration, "gitdir"), filepath.Join(identity.Registration, "commondir")} {
+		digest, err := archive.FileHash(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv.Origin.BindingFiles = append(inv.Origin.BindingFiles, archive.FileRef{Path: path, SHA256: digest})
+	}
+	inventory := write(filepath.Join(filepath.Dir(policy.Path), "inventory.json"), encode(inv))
+	ctx := context.Background()
+	if err = app.CompletedCheckout(ctx, name, operation, expected, policy, true); err == nil || !strings.Contains(err.Error(), "Test namespace HOLD") {
+		t.Fatal("legacy cleanup discarded the unqualified Test namespace", err)
+	}
+	write(receipt.Path, []byte("unexpected changed receipt"))
+	if err = app.CheckCompletedCheckoutInventory(ctx, name, expected, policy, inventory); err == nil {
+		t.Fatal("checkout accepted a drifted Test namespace")
+	}
+	if _, err = archive.ReadCheckoutPacket(policy, operation); !os.IsNotExist(err) {
+		t.Fatal("read-only qualification created a preservation packet", err)
+	}
+	write(receipt.Path, receiptBytes)
+	if err = app.CheckCompletedCheckoutInventory(ctx, name, expected, policy, inventory); err != nil {
+		t.Fatal("exact current inventory was refused", err)
+	}
+	changedGuard := errors.New("original VM or lease evidence drifted")
+	if err = app.ReclaimCompletedCheckoutWithInventory(ctx, name, operation, expected, policy, inventory, identity, nil, func() error {
+		return changedGuard
+	}); !errors.Is(err, changedGuard) {
+		t.Fatal("checkout removal ignored the original final guard", err)
+	}
+	if _, err = os.Stat(checkout); err != nil {
+		t.Fatal("guard refusal did not retain the original checkout", err)
+	}
+	var confirmed bool
+	if err = app.ReclaimCompletedCheckoutWithInventory(ctx, name, operation, expected, policy, inventory, identity, nil, func() error {
+		confirmed = true
+		return nil
+	}); err != nil || !confirmed {
+		t.Fatal("original Worktrunk did not reclaim the archived checkout", err)
+	}
+	if err = app.CompletedCheckout(ctx, name, operation, expected, policy, false); err != nil {
+		t.Fatal("original cleanup could not read the archived successor result", err)
+	}
+	packet, err := archive.ReadCheckoutPacket(policy, operation)
+	if err != nil || packet.Request.Inventory != inventory {
+		t.Fatal("archive lost the original inventory identity", err)
+	}
+	if _, err = archive.ReadCheckoutReclamation(packet); err != nil {
+		t.Fatal("archive lacks terminal checkout closure", err)
+	}
+	restoreRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(restoreRoot, "test-namespace-restore")
+	if err = archive.RestoreCheckoutRecovery(packet, destination); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := os.ReadFile(filepath.Join(destination, "registration", filepath.Base(ns), request, "receipt.json"))
+	if err != nil || string(restored) != string(receiptBytes) {
+		t.Fatalf("original receipt was not restored: %q %v", restored, err)
 	}
 }
 

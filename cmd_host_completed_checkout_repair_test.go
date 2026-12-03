@@ -129,6 +129,7 @@ func TestHostCompletedCheckoutRepairConsumesPinnedOriginalReadOnlyCLI(t *testing
 printf '%s\n' "$@" > "$0.args"
 printf '%s\n' "$NOODLE_HOST_DIR" > "$0.host"
 cat "$0.reply"
+if [ -f "$0.hold" ]; then exit 1; fi
 if [ -f "$0.fail" ]; then exit 17; fi
 `)
 	if err = os.WriteFile(path, script, 0700); err != nil {
@@ -153,10 +154,11 @@ if [ -f "$0.fail" ]; then exit 17; fi
 		t.Fatal(err)
 	}
 	repair := legacyCompletedCheckout{
-		owner: &hostOwnerBinding{HostRoot: dir, ExecutionBinary: binary, Request: request, Current: receipt},
-		app:   &worktree.App{Execution: execution.Capture(dir)},
+		owner:   &hostOwnerBinding{HostRoot: dir, ExecutionBinary: binary, Request: request, Current: receipt},
+		app:     &worktree.App{Execution: execution.Capture(dir)},
+		orderID: "original-order",
 	}
-	result, err := repair.originalCleanup(context.Background())
+	result, err := repair.originalCleanup(context.Background(), "")
 	if err != nil || result.Status != "eligible" {
 		t.Fatal("original CLI eligibility lost", result, err)
 	}
@@ -184,13 +186,47 @@ if [ -f "$0.fail" ]; then exit 17; fi
 	if err = os.WriteFile(path+".fail", nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if unknown, err := repair.originalCleanup(context.Background()); err == nil || unknown.Status != "unknown_effect" {
+	namespace := filepath.Join(dir, "soodles-test-requests.noindex")
+	if unknown, err := repair.originalCleanup(context.Background(), namespace); err == nil || unknown.Status != "unknown_effect" {
 		t.Fatal("original actor timeout did not remain unknown", unknown, err)
+	}
+	hold := "completed checkout original-order remains held: foreign Test namespace HOLD; original owner inventory required: " + namespace + " (<nil>)"
+	data, err = json.Marshal(hostResponse{hostReceipt: receipt, Status: "unknown_effect", Error: hold})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path+".reply", data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path+".hold", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repair.originalCleanup(context.Background(), namespace); err != nil {
+		t.Fatal("matching namespace HOLD should qualify archive repair", err)
+	}
+	for _, mismatch := range []string{"", namespace + ".foreign"} {
+		if _, err = repair.originalCleanup(context.Background(), mismatch); err == nil {
+			t.Fatal("missing or mismatched namespace HOLD passed repair")
+		}
 	}
 	if err = os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = repair.originalCleanup(context.Background()); err == nil {
+	if _, err = repair.originalCleanup(context.Background(), ""); err == nil {
 		t.Fatal("changed original controller still qualified cleanup")
+	}
+}
+
+func TestHostCleanupOnlyAcceptsCompleteTestInventoryReferenceOnRepair(t *testing.T) {
+	for _, args := range [][]string{
+		{"--test-inventory", "/original/test.json", "--test-inventory-sha256", strings.Repeat("a", 64)},
+		{"--repair-completed-checkout", "--test-inventory", "relative.json", "--test-inventory-sha256", strings.Repeat("a", 64)},
+		{"--repair-completed-checkout", "--test-inventory", "/original/test.json"},
+	} {
+		cmd := newHostCleanupCmd(&App{})
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "absolute Test Manager inventory") {
+			t.Fatal("unbound inventory was accepted", args, err)
+		}
 	}
 }

@@ -49,22 +49,59 @@ func (a *App) AcquireCheckoutUse(ctx context.Context, path string) (io.Closer, e
 // CompletedCheckout is called by the quiescent original Loop after it validates
 // Main's fixed disposition. This entry never commits, merges or deletes a ref.
 func (a *App) CompletedCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, apply bool) error {
-	return a.completedCheckout(ctx, name, operation, expected, policy, apply, nil, false, nil)
+	return a.completedCheckout(ctx, name, operation, expected, policy, apply, nil, false, nil, archive.FileRef{}, nil)
 }
 
 // ReclaimArchiveCheckout uses the same reversible checkout protocol with the
 // original recovery disposition's stronger incarnation binding.
 func (a *App) ReclaimArchiveCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, original archive.CheckoutIdentity, requireWorktrunk bool) error {
-	return a.completedCheckout(ctx, name, operation, expected, policy, true, &original, requireWorktrunk, nil)
+	return a.completedCheckout(ctx, name, operation, expected, policy, true, &original, requireWorktrunk, nil, archive.FileRef{}, nil)
 }
 
 // ReclaimLegacyArchiveCheckout uses the original archive policy with the
 // successor's fixed removal tool for an already bound local recovery.
 func (a *App) ReclaimLegacyArchiveCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, original archive.CheckoutIdentity, tool archive.FileRef) error {
-	return a.completedCheckout(ctx, name, operation, expected, policy, true, &original, true, &tool)
+	return a.completedCheckout(ctx, name, operation, expected, policy, true, &original, true, &tool, archive.FileRef{}, nil)
 }
 
-func (a *App) completedCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, apply bool, original *archive.CheckoutIdentity, requireWorktrunk bool, legacyTool *archive.FileRef) error {
+// CheckCompletedCheckoutInventory reads the Test namespace against the retained Git identity.
+func (a *App) CheckCompletedCheckoutInventory(ctx context.Context, name string, expected CheckoutCandidate, policy, inventory archive.FileRef) error {
+	if inventory == (archive.FileRef{}) {
+		return fmt.Errorf("original Test Manager inventory is required")
+	}
+	custody, err := ReadCustody(ctx, a.execution(), WorktreePath(a.Root, name))
+	if err != nil {
+		return err
+	}
+	identity, err := a.ReadCheckoutIdentity(custody.Physical)
+	if err != nil {
+		return err
+	}
+	if err = a.verifyCompletedCheckoutCandidate(identity, expected); err != nil {
+		return err
+	}
+	return archive.VerifyCheckoutInventory(archive.CheckoutRequest{
+		Operation: "inventory-readback", Identity: identity, Config: policy, Inventory: inventory,
+	})
+}
+
+// ReclaimCompletedCheckoutWithInventory preserves the Test Owner evidence through the original archive.
+func (a *App) ReclaimCompletedCheckoutWithInventory(ctx context.Context, name, operation string, expected CheckoutCandidate, policy, inventory archive.FileRef, original archive.CheckoutIdentity, legacyTool *archive.FileRef, confirm func() error) error {
+	if inventory == (archive.FileRef{}) {
+		return fmt.Errorf("original Test Manager inventory is required")
+	}
+	return a.completedCheckout(ctx, name, operation, expected, policy, true, &original, true, legacyTool, inventory, confirm)
+}
+
+func (a *App) verifyCompletedCheckoutCandidate(identity archive.CheckoutIdentity, expected CheckoutCandidate) error {
+	tree, err := a.gitOutput("-C", identity.Path, "rev-parse", "HEAD^{tree}")
+	if err != nil || identity.Head != expected.Head || identity.Ref != expected.Branch || tree != expected.Tree {
+		return fmt.Errorf("checkout differs from original accepted HEAD/tree/branch: %v", err)
+	}
+	return nil
+}
+
+func (a *App) completedCheckout(ctx context.Context, name, operation string, expected CheckoutCandidate, policy archive.FileRef, apply bool, original *archive.CheckoutIdentity, requireWorktrunk bool, legacyTool *archive.FileRef, inventory archive.FileRef, confirm func() error) error {
 	if expected.Head == "" || expected.Tree == "" || !strings.HasPrefix(expected.Branch, "refs/heads/") {
 		return fmt.Errorf("original accepted checkout candidate is unavailable")
 	}
@@ -81,7 +118,8 @@ func (a *App) completedCheckout(ctx context.Context, name, operation string, exp
 			return fmt.Errorf("checkout missing without original preservation evidence: %w", readErr)
 		}
 		if packet.Source.Head != expected.Head || packet.Source.Branch != expected.Branch ||
-			(original != nil && packet.Request.Identity != *original) {
+			(original != nil && packet.Request.Identity != *original) ||
+			(inventory != (archive.FileRef{}) && packet.Request.Inventory != inventory) {
 			return fmt.Errorf("removed checkout differs from original accepted candidate")
 		}
 		if packet.Request.Identity.Path == logical || packet.Source.Path == logical {
@@ -116,13 +154,14 @@ func (a *App) completedCheckout(ctx context.Context, name, operation string, exp
 	if original != nil && identity != *original {
 		return fmt.Errorf("original checkout incarnation changed")
 	}
-	foreign := filepath.Join(identity.Registration, "soodles-test-requests.noindex")
-	if _, err := os.Lstat(foreign); !os.IsNotExist(err) {
-		return fmt.Errorf("foreign Test namespace HOLD; original owner inventory required: %s (%v)", foreign, err)
+	if inventory == (archive.FileRef{}) {
+		foreign := filepath.Join(identity.Registration, "soodles-test-requests.noindex")
+		if _, err := os.Lstat(foreign); !os.IsNotExist(err) {
+			return fmt.Errorf("foreign Test namespace HOLD; original owner inventory required: %s (%v)", foreign, err)
+		}
 	}
-	tree, err := a.gitOutput("-C", custody.Physical, "rev-parse", "HEAD^{tree}")
-	if err != nil || identity.Head != expected.Head || identity.Ref != expected.Branch || tree != expected.Tree {
-		return fmt.Errorf("checkout differs from original accepted HEAD/tree/branch: %v", err)
+	if err = a.verifyCompletedCheckoutCandidate(identity, expected); err != nil {
+		return err
 	}
 	cfg, err := archive.LoadConfig(policy.Path)
 	if err != nil {
@@ -153,6 +192,9 @@ func (a *App) completedCheckout(ctx context.Context, name, operation string, exp
 		if packet.Request.Identity != identity {
 			return fmt.Errorf("original checkout incarnation changed")
 		}
+		if inventory != (archive.FileRef{}) && packet.Request.Inventory != inventory {
+			return fmt.Errorf("original Test Manager inventory differs from the archive packet")
+		}
 		if pending, err := archive.CheckoutRemovalPending(packet); err != nil || pending {
 			return fmt.Errorf("original checkout removal is pending or UNKNOWN; do not replay: %v", err)
 		}
@@ -162,7 +204,7 @@ func (a *App) completedCheckout(ctx context.Context, name, operation string, exp
 	} else if !os.IsNotExist(err) {
 		return err
 	} else {
-		request := archive.CheckoutRequest{Operation: operation, Identity: identity, Config: policy}
+		request := archive.CheckoutRequest{Operation: operation, Identity: identity, Config: policy, Inventory: inventory}
 		if err = archive.VerifyCheckoutUnreserved(request); err != nil {
 			return err
 		}
@@ -206,6 +248,11 @@ func (a *App) completedCheckout(ctx context.Context, name, operation string, exp
 	current, err := a.ReadCheckoutIdentity(custody.Physical)
 	if err != nil || current != identity {
 		return fmt.Errorf("checkout identity changed after restoration: %v", err)
+	}
+	if confirm != nil {
+		if err = confirm(); err != nil {
+			return err
+		}
 	}
 	if err = archive.BeginCheckoutRemoval(packet); err != nil {
 		return err

@@ -245,6 +245,18 @@ func TestCodeOnlyCheckoutPreservesOriginalBranch(t *testing.T) {
 		}
 	}
 	assert(true, false)
+	foreign := filepath.Join(run(checkout, "rev-parse", "--absolute-git-dir"), "soodles-test-requests.noindex")
+	if err := os.Mkdir(foreign, 0700); err != nil {
+		t.Fatal(err)
+	}
+	assert(false, true)
+	if present, err := readCodeOnlyCheckoutStatus(ctx, binding, control, head, true); present ||
+		err == nil || !strings.Contains(err.Error(), "foreign Test namespace HOLD") {
+		t.Fatalf("offline settlement bypassed Test inventory: %t, %v", present, err)
+	}
+	if err := os.Remove(foreign); err != nil {
+		t.Fatal(err)
+	}
 	run(repo, "worktree", "lock", checkout)
 	assert(false, true)
 	run(repo, "worktree", "unlock", checkout)

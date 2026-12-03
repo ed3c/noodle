@@ -436,6 +436,10 @@ func readCodeOnlyCheckout(ctx context.Context, b admission.MachineSessionBinding
 }
 
 func readCodeOnlyCheckoutStatus(ctx context.Context, b admission.MachineSessionBinding, control worktree.TaskControl, head string, offline bool) (bool, error) {
+	return readCodeOnlyCheckoutWithTestNamespace(ctx, b, control, head, offline, false)
+}
+
+func readCodeOnlyCheckoutWithTestNamespace(ctx context.Context, b admission.MachineSessionBinding, control worktree.TaskControl, head string, offline, preserveTestNamespace bool) (bool, error) {
 	path, name := b.WorktreePath, filepath.Base(b.WorktreePath)
 	logical := filepath.Join(b.ProjectDir, ".worktrees", name)
 	branch := "refs/heads/" + name
@@ -492,6 +496,15 @@ func readCodeOnlyCheckoutStatus(ctx context.Context, b admission.MachineSessionB
 	adminDir := strings.TrimSpace(string(admin))
 	if err != nil || !filepath.IsAbs(adminDir) {
 		return false, errors.Join(errors.New("original Worker Git metadata is unavailable"), err)
+	}
+	namespace := filepath.Join(adminDir, "soodles-test-requests.noindex")
+	if info, err := os.Lstat(namespace); !os.IsNotExist(err) {
+		if err != nil || !info.IsDir() {
+			return false, fmt.Errorf("foreign Test namespace HOLD; original archive preservation required (%v)", err)
+		}
+		if !preserveTestNamespace {
+			return false, &offlineCodeTestNamespaceHold{Repository: path, Namespace: namespace}
+		}
 	}
 	for _, marker := range []string{
 		"index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_START",

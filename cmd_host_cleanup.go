@@ -18,9 +18,16 @@ import (
 )
 
 func newHostCleanupCmd(app *App) *cobra.Command {
-	var requestFile, instanceID, tool, digest string
+	var requestFile, instanceID, tool, digest, inventoryPath, inventoryDigest string
 	var apply, repairCheckout, settleArchived bool
 	cmd := &cobra.Command{Use: "cleanup", Short: "Inspect or release completed contexts through their original Host", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		var inventory archive.FileRef
+		if cmd.Flags().Changed("test-inventory") || cmd.Flags().Changed("test-inventory-sha256") {
+			if !repairCheckout || !filepath.IsAbs(inventoryPath) || filepath.Clean(inventoryPath) != inventoryPath || !validOfflineRetirementDigest(inventoryDigest) {
+				return errors.New("completed checkout repair requires an absolute Test Manager inventory and its exact SHA-256")
+			}
+			inventory = archive.FileRef{Path: inventoryPath, SHA256: inventoryDigest}
+		}
 		if settleArchived {
 			if repairCheckout || requestFile == "" || instanceID == "" || tool != "" || digest != "" {
 				return errors.New("archived checkout settlement requires only the original request and Host instance")
@@ -32,7 +39,7 @@ func newHostCleanupCmd(app *App) *cobra.Command {
 				return errors.New("completed checkout repair requires the original request, instance and Worktrunk FileRef")
 			}
 			output, err := repairLegacyCompletedCheckout(cmd.Context(), app.projectDir, requestFile, instanceID,
-				archive.FileRef{Path: tool, SHA256: digest}, apply)
+				archive.FileRef{Path: tool, SHA256: digest}, inventory, apply)
 			if err != nil {
 				output["error"] = err.Error()
 			}
@@ -101,6 +108,8 @@ func newHostCleanupCmd(app *App) *cobra.Command {
 	cmd.Flags().BoolVar(&settleArchived, "settle-legacy-completed", false, "Settle a verified archived OpenShell checkout through its original Host")
 	cmd.Flags().StringVar(&tool, "worktrunk", "", "Exact Worktrunk executable for a legacy completed checkout")
 	cmd.Flags().StringVar(&digest, "worktrunk-sha256", "", "Expected digest of the legacy checkout removal executable")
+	cmd.Flags().StringVar(&inventoryPath, "test-inventory", "", "Original Test Manager inventory for the exact linked checkout")
+	cmd.Flags().StringVar(&inventoryDigest, "test-inventory-sha256", "", "Expected digest of the original Test Manager inventory")
 	return cmd
 }
 
