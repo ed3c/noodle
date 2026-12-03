@@ -52,6 +52,37 @@ func checkSettledRetirementScope(owners map[string]hostTaskOwner, commits []stri
 	return nil
 }
 
+// An interrupted controller can finish only the already-fenced lifetime.
+// This readback never calls the original Host.
+func readSettledRetirementExit(ctx context.Context, root string, pool hostPool, generation hostGeneration,
+	budget *admission.Budget, native emptyHostRetirementNative, intent emptyHostRetirementIntent,
+	journal emptyHostRetirementJournal) (map[string]string, []string, error) {
+	original := intent.Generation
+	if pool.Active != "" || generation.ID != original.ID || generation.Directory != original.Directory ||
+		generation.Process != original.Process || generation.Binary != original.Binary || generation.SHA != original.SHA ||
+		generation.Preparation == nil || original.Preparation == nil || *generation.Preparation != *original.Preparation {
+		return nil, nil, errors.New("original fenced Host generation changed")
+	}
+	if _, err := readResidentExitWitness(root, generation); err != nil {
+		return nil, nil, err
+	}
+	absent, err := native.absent(generation.Process)
+	if err != nil || !absent {
+		return nil, nil, errors.Join(errors.New("original process group exit is unresolved"), err)
+	}
+	ownersSHA, err := managedOwnersSHA(pool.Owners, "")
+	if err != nil || ownersSHA != intent.OwnersSHA {
+		return nil, nil, errors.Join(errors.New("original retirement owner history changed"), err)
+	}
+	fence := admission.EmptyResidentRetirementFence{HostRoot: root, Generation: generation.ID,
+		Intent: admission.MachineSettlementFile(journal.Intent), Inventory: admission.MachineSettlementFile(intent.Inventory)}
+	closed, err := budget.ReadSettledResidentRetirement(*generation.Preparation, fence, intent.SettledOwners)
+	if err != nil || journal.Phase == "retired" && !closed {
+		return nil, nil, errors.Join(errors.New("original resident reservation fence or closure is not proven"), err)
+	}
+	return readSettledRetirement(ctx, root, generation, pool.Owners, budget)
+}
+
 const legacyCompletedDetachRole = "legacy_completed_detach"
 
 type legacyCompletedDetachWitness struct {

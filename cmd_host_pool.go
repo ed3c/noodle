@@ -224,6 +224,9 @@ func launchHostGenerationWithSource(ctx context.Context, root, binary, digest st
 	if !ok || prepared.Preparation.ID == "" || prepared.Root != root || prepared.Binary.Path != binary || prepared.Binary.SHA256 != digest {
 		return hostGeneration{}, fmt.Errorf("%w: original resident preparation required before generation effects", admission.ErrDeferred)
 	}
+	if err := verifyOfflineHostGrowth(root); err != nil {
+		return hostGeneration{}, err
+	}
 	// The original Goal producer already fenced this exact lifetime. Carry its
 	// in-process result; the child independently reads the same persisted row.
 	preparation := prepared.Preparation
@@ -338,12 +341,19 @@ func ensureRollingHost(ctx context.Context, binary, root string) error {
 		return err
 	}
 	defer lock.Close()
-	if p, err := readHostPool(root); err == nil && p.Active != "" {
-		if _, err = nativeHostRPC(ctx, p.Generations[p.Active].Directory, hostRequest{Operation: "resources"}); err != nil {
-			return errors.New("selected Host unavailable; original generation readback required")
+	if p, err := readHostPool(root); err == nil {
+		if p.Active != "" {
+			if _, err = nativeHostRPC(ctx, p.Generations[p.Active].Directory, hostRequest{Operation: "resources"}); err != nil {
+				return errors.New("selected Host unavailable; original generation readback required")
+			}
+			return nil
 		}
-		return nil
-	} else if err != nil && !os.IsNotExist(err) {
+		for id := range p.Generations {
+			if _, err := os.Lstat(filepath.Join(root, "g", id, "offline-code-only-intent.json")); !os.IsNotExist(err) {
+				return errors.New("original offline retirement has fenced this Host root")
+			}
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
 	// Shared fencing prevents an old unpooled launcher from starting a second,

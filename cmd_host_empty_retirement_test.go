@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -662,5 +663,144 @@ func TestCompletedHostRetirementHoldRequiresExactScope(t *testing.T) {
 	pool, err := readHostPool(host.controlRoot())
 	if err != nil || pool.Active != "" || budget.Snapshot().MachineCapacity.Leases != 0 {
 		t.Fatal("commit-scoped retirement did not close the original Host and lease", pool, err)
+	}
+}
+
+func TestCompletedHostRetirementContinuesAfterOriginalExit(t *testing.T) {
+	for _, phase := range []string{"prepared", "fenced"} {
+		t.Run(phase, func(t *testing.T) {
+			owner, goal, budget, host, native := emptyRetirementControllerFixture(t, "missing-witness")
+			head := settleRetirementFixtureWorker(t, host, budget)
+			pool, err := readHostPool(host.controlRoot())
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := pool.Owners[strings.Repeat("d", 32)].Current
+			requestPath := filepath.Join(owner, "original-request.json")
+			request := hostRequestBinding{
+				Schema: 1, RequestID: original.RequestID, Operation: "attach", ProjectDir: original.ProjectDir,
+				Status: "accepted", RequiredHostInstanceID: host.instanceID, HostDir: host.controlRoot(),
+				BinarySHA256: host.binarySHA,
+			}
+			if err := saveHostRequest(requestPath, request); err != nil {
+				t.Fatal(err)
+			}
+			receipts, err := json.Marshal([]hostReceipt{original})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = retirementImmutableFile(filepath.Join(host.dir, "receipts.json"), receipts); err != nil {
+				t.Fatal(err)
+			}
+			native.expectedSettledCommit = head
+			rpc := native.rpc
+			if phase == "prepared" {
+				native.rpc = func(ctx context.Context, dir string, request hostRequest) (json.RawMessage, error) {
+					pool, err := readHostPool(host.controlRoot())
+					if err != nil || pool.Active == "" {
+						return nil, errors.New("original barrier reply unavailable before journal checkpoint")
+					}
+					return rpc(ctx, dir, request)
+				}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			interrupted, err := retireCompletedGoalHost(ctx, owner, goal, host.instanceID, host.binaryPath, true, native)
+			if err == nil || interrupted["status"] != "unknown" || budget.Snapshot().MachineCapacity.Leases != 1 {
+				t.Fatal("interrupted retirement unexpectedly returned capacity", interrupted, err)
+			}
+			native.rpc = func(context.Context, string, hostRequest) (json.RawMessage, error) {
+				t.Fatal("retirement continuation called the original Host")
+				return nil, nil
+			}
+			stopped := true
+			native.absent = func(procx.ProcessRecord) (bool, error) { return stopped, nil }
+			retire := func(apply bool) map[string]any {
+				t.Helper()
+				result, err := retireCompletedGoalHost(t.Context(), owner, goal, host.instanceID, host.binaryPath, apply, native)
+				if err != nil {
+					t.Fatal("original retirement unavailable", result, err)
+				}
+				return result
+			}
+			pending := retire(false)
+			journal := pending["native_retirement"].(map[string]any)["journal"].(emptyHostRetirementJournal)
+			if journal.Phase != phase || pending["status"] != "unknown" || retire(true)["status"] != "unknown" {
+				t.Fatal("missing original exit witness granted a retirement effect", pending)
+			}
+			if result, err := readSettledHostRequest(t.Context(), original.ProjectDir, requestPath, native); err == nil {
+				t.Fatal("detached request readback accepted missing exit evidence", result)
+			}
+			if err = host.saveResidentExitWitness(); err != nil {
+				t.Fatal(err)
+			}
+			stopped = false
+			if pending := retire(false); pending["status"] != "unknown" {
+				t.Fatal("witness without process-group absence granted a retirement effect", pending)
+			}
+			stopped = true
+			detached, err := readSettledHostRequest(t.Context(), original.ProjectDir, requestPath, native)
+			if err != nil || detached.ContextState != "detached" || detached.RequestID != original.RequestID ||
+				budget.Snapshot().MachineCapacity.Leases != 1 {
+				t.Fatal("the original request is detached before its separate resident lease is returned", detached, err)
+			}
+			native.expectedSettledCommit = strings.Repeat("f", 40)
+			if pending := retire(false); pending["status"] != "unknown" {
+				t.Fatal("foreign commit granted a retirement effect", pending)
+			}
+			native.expectedSettledCommit = head
+			plan := retire(false)
+			argv := []string{host.binaryPath, "host", "retire-completed", "--goal-file", goal, "--expected-host-instance", host.instanceID, "--expected-settled-commit", head, "--apply"}
+			next := map[string]any{"owner": "noodle.swap-manager", "operation": "completed_host_retirement", "argv": argv}
+			if plan["status"] != "eligible" || !reflect.DeepEqual(plan["next"], next) ||
+				budget.Snapshot().MachineCapacity.Leases != 1 {
+				t.Fatal("original exit did not offer the exact continuation", plan)
+			}
+			for _, apply := range []bool{true, false} {
+				result := retire(apply)
+				if result["status"] != "retired" || result["lease_returned"] != true ||
+					result["runtime_disk_bytes"] != 0 || result["process_group_absent"] != true ||
+					!reflect.DeepEqual(result["commits"], []string{head}) ||
+					budget.Snapshot().MachineCapacity.Leases != 0 {
+					t.Fatal("original continuation failed to close the same lifetime", result)
+				}
+			}
+		})
+	}
+}
+
+func TestCompletedHostRetirementWaitsForExitAfterSocketEOF(t *testing.T) {
+	owner, goal, budget, host, native := emptyRetirementControllerFixture(t, "missing-witness")
+	settleRetirementFixtureWorker(t, host, budget)
+	rpc := native.rpc
+	sawEOF := false
+	native.rpc = func(ctx context.Context, dir string, request hostRequest) (json.RawMessage, error) {
+		pool, err := readHostPool(host.controlRoot())
+		if err != nil {
+			return nil, err
+		}
+		if pool.Active == "" {
+			sawEOF = true
+			return nil, io.EOF
+		}
+		return rpc(ctx, dir, request)
+	}
+	afterEOF := 0
+	native.absent = func(procx.ProcessRecord) (bool, error) {
+		if !sawEOF {
+			return false, nil
+		}
+		afterEOF++
+		if afterEOF == 2 {
+			return false, host.saveResidentExitWitness()
+		}
+		return afterEOF > 2, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	result, err := retireCompletedGoalHost(ctx, owner, goal, host.instanceID, host.binaryPath, true, native)
+	if err != nil || !sawEOF || result["status"] != "retired" ||
+		result["lease_returned"] != true || budget.Snapshot().MachineCapacity.Leases != 0 {
+		t.Fatal("automatic retirement lost the original exit race", result, err)
 	}
 }

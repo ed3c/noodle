@@ -35,5 +35,14 @@ func ReadArchivedCheckoutMachineSettlement(directory string, original MachineSes
 	if !reflect.DeepEqual(*lease.Settlement, want) {
 		return false, errors.New("original archived worker lease has a different settlement")
 	}
-	return true, verifyMachineSettlementFiles(want.Sources)
+	if want.NativeDeletionOutcome != OfflineHostStorageAbsent {
+		return true, verifyMachineSettlementFiles(want.Sources)
+	}
+	if err := verifyMachineSettlementFiles(want.Sources); err != nil {
+		return false, err
+	}
+	if err := verifyOfflineCodeOnlySettlementReceipt(original, want); err != nil {
+		return false, err
+	}
+	return true, nil
 }

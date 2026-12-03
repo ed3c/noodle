@@ -83,8 +83,9 @@ func matchesRetirementGoalSelection(original []byte, selectionPath string, selec
 
 func newHostCompletedRetirementCmd() *cobra.Command {
 	var goal, expected, expectedCommit, request, expectedAttempt, expectedSession string
-	var worktrunkPath, worktrunkSHA string
-	var apply, machine, codeOnly bool
+	var worktrunkPath, worktrunkSHA, offlineRequestPath, offlineRequestSHA string
+	var apply, machine, codeOnly, offline bool
+	var expectedPlan string
 	cmd := &cobra.Command{
 		Use: "retire-completed", Short: "Retire one settled original Goal Host and reclaim its runtime storage", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -105,6 +106,18 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 			}
 			if machine && (goal != "" || expected != "" || apply || codeOnly) {
 				return errors.New("machine readback cannot select a Goal, Host instance or apply retirement")
+			}
+			if offline && (!codeOnly || machine || request != "" || !validPoolID(expected)) ||
+				(offline && apply || cmd.Flags().Changed("expected-plan-sha256")) && (!offline || !validOfflineRetirementDigest(expectedPlan)) {
+				return errors.New("offline code-only retirement requires the original Host and an exact plan digest to apply")
+			}
+			var offlineRequest *loopruntime.SessionReadbackFileRef
+			if cmd.Flags().Changed("offline-request-file") || cmd.Flags().Changed("offline-request-sha256") {
+				if !offline || !filepath.IsAbs(offlineRequestPath) || filepath.Clean(offlineRequestPath) != offlineRequestPath ||
+					!validOfflineRetirementDigest(offlineRequestSHA) {
+					return errors.New("offline code-only original native request requires an exact absolute FileRef")
+				}
+				offlineRequest = &loopruntime.SessionReadbackFileRef{Path: offlineRequestPath, SHA256: offlineRequestSHA}
 			}
 			if cmd.Flags().Changed("expected-settled-commit") &&
 				(machine || codeOnly || !codeOnlyCommit.MatchString(expectedCommit)) {
@@ -138,7 +151,9 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 			}
 			var result map[string]any
 			if codeOnly {
-				if request != "" {
+				if offline {
+					result, err = retireOfflineCodeOnlyHost(cmd.Context(), root, goal, expected, exe, tool, offlineRequest, apply, expectedPlan)
+				} else if request != "" {
 					result, err = retireSelectedCodeOnlyHost(cmd.Context(), root, goal, expected, exe, request, expectedAttempt, expectedSession, tool, apply)
 				} else {
 					result, err = retireCodeOnlyHost(cmd.Context(), root, goal, expected, exe, tool, apply)
@@ -162,6 +177,10 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 	cmd.Flags().StringVar(&expectedCommit, "expected-settled-commit", "", "Require a single original settlement with this commit")
 	cmd.Flags().BoolVar(&apply, "apply", false, "Reclaim only after original worker and resident settlement is proven")
 	cmd.Flags().BoolVar(&codeOnly, "code-only", false, "Retire the exact original local Host while preserving its branch")
+	cmd.Flags().BoolVar(&offline, "offline", false, "Retire an original stopped Host from independently verified code and VM custody")
+	cmd.Flags().StringVar(&offlineRequestPath, "offline-request-file", "", "Original native admission request for an external semantic source")
+	cmd.Flags().StringVar(&offlineRequestSHA, "offline-request-sha256", "", "Exact SHA-256 of the original external native admission request")
+	cmd.Flags().StringVar(&expectedPlan, "expected-plan-sha256", "", "Exact offline preview digest required for apply")
 	cmd.Flags().StringVar(&request, "request-file", "", "Exact original native local task selection for code-only retirement")
 	cmd.Flags().StringVar(&expectedAttempt, "expected-attempt", "", "Exact original code-only attempt from readback")
 	cmd.Flags().StringVar(&expectedSession, "expected-session", "", "Exact original code-only session from readback")
@@ -186,7 +205,7 @@ func retireCompletedGoalHost(ctx context.Context, root, goalFile, expected, exec
 	if native.expectedSettledCommit != "" && !codeOnlyCommit.MatchString(native.expectedSettledCommit) {
 		return fail(errors.New("original settled commit is invalid"))
 	}
-	native.settled, native.expectedInstance = true, expected
+	native.completedCLI, native.settled, native.expectedInstance = true, true, expected
 	actor, err := retireEmptyGoalHost(ctx, root, goalFile, false, native)
 	result["native_retirement"] = actor
 	if err != nil {
@@ -219,12 +238,13 @@ func retireCompletedGoalHost(ctx context.Context, root, goalFile, expected, exec
 	native.expectedInstance = instance
 
 	phase := actor["status"]
-	if phase == "prepared" || phase == "fenced" {
+	pending := phase == "prepared" || phase == "fenced"
+	if pending && actor["resume_ready"] != true {
 		result["status"] = "unknown"
 		result["next"] = map[string]any{"owner": "noodle.swap-manager", "operation": "completed_host_retirement_readback", "argv": next}
 		return result, nil
 	}
-	if phase == "empty_actor_observed" {
+	if phase == "empty_actor_observed" || pending {
 		if !apply {
 			result["status"], result["commits"] = "eligible", actor["commits"]
 			return result, nil
@@ -354,6 +374,10 @@ func checkCompletedVMTree(root *os.Root, name string) (bool, error) {
 }
 
 func reclaimCompletedHostRuntime(hostRoot, instance string, apply bool) (bool, error) {
+	return reclaimHostRuntimeWithInventory(hostRoot, instance, apply, checkCompletedVMTree)
+}
+
+func reclaimHostRuntimeWithInventory(hostRoot, instance string, apply bool, check func(*os.Root, string) (bool, error)) (bool, error) {
 	dir := filepath.Join(hostRoot, "openshell")
 	if canonical, err := filepath.EvalSymlinks(dir); err != nil || canonical != dir {
 		return false, errors.Join(errors.New("original OpenShell runtime root changed"), err)
@@ -364,11 +388,11 @@ func reclaimCompletedHostRuntime(hostRoot, instance string, apply bool) (bool, e
 	}
 	defer root.Close()
 	staged := ".vm-retiring-" + instance
-	vm, err := checkCompletedVMTree(root, "vm")
+	vm, err := check(root, "vm")
 	if err != nil {
 		return false, err
 	}
-	quarantine, err := checkCompletedVMTree(root, staged)
+	quarantine, err := check(root, staged)
 	if err != nil {
 		return false, err
 	}
@@ -399,7 +423,7 @@ func reclaimCompletedHostRuntime(hostRoot, instance string, apply bool) (bool, e
 		quarantine = true
 	}
 	if quarantine {
-		if _, err = checkCompletedVMTree(root, staged); err != nil {
+		if _, err = check(root, staged); err != nil {
 			return false, err
 		}
 		if err = root.RemoveAll(staged); err != nil {
@@ -414,5 +438,5 @@ func reclaimCompletedHostRuntime(hostRoot, instance string, apply bool) (bool, e
 	if err = filex.SyncDir(dir); err != nil {
 		return false, err
 	}
-	return reclaimCompletedHostRuntime(hostRoot, instance, false)
+	return reclaimHostRuntimeWithInventory(hostRoot, instance, false, check)
 }

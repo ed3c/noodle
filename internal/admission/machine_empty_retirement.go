@@ -45,6 +45,9 @@ func verifyEmptyResidentRetirementFiles(fence EmptyResidentRetirementFence) erro
 }
 
 func refuseRetiredPreparationHost(state *machineState, source PreparationSource) error {
+	if err := offlineGrowthAllowed(state, source.Bindings["host_root"], ""); err != nil {
+		return err
+	}
 	if err := refuseManagedSwitchSource(state, source); err != nil {
 		return err
 	}

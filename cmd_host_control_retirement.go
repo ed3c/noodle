@@ -480,21 +480,36 @@ func readRetiringControlCheckout(ctx context.Context, control worktree.TaskContr
 		Name, Template, Result string
 	}
 	var checkout struct {
-		Path, Branch, Primary string
+		Path, Branch string
+		Primary      json.RawMessage
 	}
+	var primary *string
 	cmd := exec.CommandContext(ctx, tool, "-C", control.ControlRoot, "step", "eval", "--format", "json", template)
 	if raw, err := cmd.Output(); err != nil || json.Unmarshal(raw, &observed) != nil ||
 		observed.Name != "eval" || observed.Template != template || json.Unmarshal([]byte(observed.Result), &checkout) != nil ||
 		checkout.Path != control.ControlRoot || checkout.Branch != control.Branch ||
-		!filepath.IsAbs(checkout.Primary) || checkout.Primary == checkout.Path {
+		json.Unmarshal(checkout.Primary, &primary) != nil || primary != nil && (!filepath.IsAbs(*primary) || *primary == checkout.Path) {
 		return false, errors.Join(errors.New("original Worktrunk path or branch readback unavailable"), err)
+	}
+	common, err := git(control.Repository, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return false, err
 	}
 	raw, err := retirementControlGit(ctx, control.Repository, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return false, err
 	}
+	rows := strings.Split(string(raw), "\x00\x00")
+	if primary == nil {
+		// Worktrunk reports no primary checkout when Git's first entry is
+		// the bare common repository. Require Git to confirm that layout.
+		first := strings.Split(rows[0], "\x00")
+		if !filepath.IsAbs(common) || first[0] != "worktree "+common || !slices.Contains(first, "bare") {
+			return false, errors.New("original Worktrunk primary checkout is missing without a bare Git common repository")
+		}
+	}
 	matches := 0
-	for _, row := range strings.Split(string(raw), "\x00\x00") {
+	for _, row := range rows {
 		fields := strings.Split(row, "\x00")
 		hasPath := slices.Contains(fields, "worktree "+control.ControlRoot)
 		hasBranch := slices.Contains(fields, "branch "+branch)
@@ -523,10 +538,6 @@ func readRetiringControlCheckout(ctx context.Context, control worktree.TaskContr
 		if got, err := git(control.ControlRoot, read.args...); err != nil || got != read.want {
 			return false, errors.Join(errors.New("original task control worktree identity or files changed"), err)
 		}
-	}
-	common, err := git(control.Repository, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return false, err
 	}
 	read, err := git(control.ControlRoot, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil || common != read {

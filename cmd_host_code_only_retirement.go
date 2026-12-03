@@ -432,6 +432,10 @@ func codeOnlyBranchWitness(ctx context.Context, b admission.MachineSessionBindin
 }
 
 func readCodeOnlyCheckout(ctx context.Context, b admission.MachineSessionBinding, control worktree.TaskControl, head string) (bool, error) {
+	return readCodeOnlyCheckoutStatus(ctx, b, control, head, false)
+}
+
+func readCodeOnlyCheckoutStatus(ctx context.Context, b admission.MachineSessionBinding, control worktree.TaskControl, head string, offline bool) (bool, error) {
 	path, name := b.WorktreePath, filepath.Base(b.WorktreePath)
 	logical := filepath.Join(b.ProjectDir, ".worktrees", name)
 	branch := "refs/heads/" + name
@@ -505,7 +509,13 @@ func readCodeOnlyCheckout(ctx context.Context, b admission.MachineSessionBinding
 			return false, errors.New("original Worker checkout index may hide working files")
 		}
 	}
-	status, err := codeOnlyGit(ctx, path, "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none")
+	status, err := codeOnlyGit(ctx, path, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none")
+	if err == nil && len(status) != 0 && offline {
+		err = verifyOfflineIgnoredDependencies(ctx, path, index, status)
+		if err == nil {
+			return true, nil
+		}
+	}
 	if err != nil || len(status) != 0 {
 		return false, errors.Join(errors.New("original Worker checkout has uncommitted files or Git status is unavailable"), err)
 	}
