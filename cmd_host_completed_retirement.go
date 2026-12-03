@@ -83,7 +83,7 @@ func matchesRetirementGoalSelection(original []byte, selectionPath string, selec
 
 func newHostCompletedRetirementCmd() *cobra.Command {
 	var goal, expected, expectedCommit, request, expectedAttempt, expectedSession string
-	var worktrunkPath, worktrunkSHA string
+	var worktrunkPath, worktrunkSHA, offlineRequestPath, offlineRequestSHA string
 	var apply, machine, codeOnly, offline bool
 	var expectedPlan string
 	cmd := &cobra.Command{
@@ -110,6 +110,14 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 			if offline && (!codeOnly || machine || request != "" || !validPoolID(expected)) ||
 				(offline && apply || cmd.Flags().Changed("expected-plan-sha256")) && (!offline || !validOfflineRetirementDigest(expectedPlan)) {
 				return errors.New("offline code-only retirement requires the original Host and an exact plan digest to apply")
+			}
+			var offlineRequest *loopruntime.SessionReadbackFileRef
+			if cmd.Flags().Changed("offline-request-file") || cmd.Flags().Changed("offline-request-sha256") {
+				if !offline || !filepath.IsAbs(offlineRequestPath) || filepath.Clean(offlineRequestPath) != offlineRequestPath ||
+					!validOfflineRetirementDigest(offlineRequestSHA) {
+					return errors.New("offline code-only original native request requires an exact absolute FileRef")
+				}
+				offlineRequest = &loopruntime.SessionReadbackFileRef{Path: offlineRequestPath, SHA256: offlineRequestSHA}
 			}
 			if cmd.Flags().Changed("expected-settled-commit") &&
 				(machine || codeOnly || !codeOnlyCommit.MatchString(expectedCommit)) {
@@ -144,7 +152,7 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 			var result map[string]any
 			if codeOnly {
 				if offline {
-					result, err = retireOfflineCodeOnlyHost(cmd.Context(), root, goal, expected, exe, tool, apply, expectedPlan)
+					result, err = retireOfflineCodeOnlyHost(cmd.Context(), root, goal, expected, exe, tool, offlineRequest, apply, expectedPlan)
 				} else if request != "" {
 					result, err = retireSelectedCodeOnlyHost(cmd.Context(), root, goal, expected, exe, request, expectedAttempt, expectedSession, tool, apply)
 				} else {
@@ -170,6 +178,8 @@ func newHostCompletedRetirementCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&apply, "apply", false, "Reclaim only after original worker and resident settlement is proven")
 	cmd.Flags().BoolVar(&codeOnly, "code-only", false, "Retire the exact original local Host while preserving its branch")
 	cmd.Flags().BoolVar(&offline, "offline", false, "Retire an original stopped Host from independently verified code and VM custody")
+	cmd.Flags().StringVar(&offlineRequestPath, "offline-request-file", "", "Original native admission request for an external semantic source")
+	cmd.Flags().StringVar(&offlineRequestSHA, "offline-request-sha256", "", "Exact SHA-256 of the original external native admission request")
 	cmd.Flags().StringVar(&expectedPlan, "expected-plan-sha256", "", "Exact offline preview digest required for apply")
 	cmd.Flags().StringVar(&request, "request-file", "", "Exact original native local task selection for code-only retirement")
 	cmd.Flags().StringVar(&expectedAttempt, "expected-attempt", "", "Exact original code-only attempt from readback")

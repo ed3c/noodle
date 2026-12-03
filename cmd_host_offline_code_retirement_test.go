@@ -17,6 +17,89 @@ import (
 	"github.com/poteto/noodle/worktree/archive"
 )
 
+func TestOfflineCodeOnlyExternalRequestFlagsRequireExactFileRef(t *testing.T) {
+	const path = "/fixture/owner/admission/host-request.json"
+	prefix := []string{"--goal-file", "/fixture/goal", "--expected-host-instance", strings.Repeat("a", 32), "--code-only", "--offline"}
+	hash := strings.Repeat("b", 64)
+	for _, args := range [][]string{
+		append(slices.Clone(prefix), "--offline-request-file", path),
+		append(slices.Clone(prefix), "--offline-request-sha256", hash),
+		append(slices.Clone(prefix), "--offline-request-file", "request.json", "--offline-request-sha256", hash),
+		append(slices.Clone(prefix), "--offline-request-file", "/fixture/./request.json", "--offline-request-sha256", hash),
+		append(slices.Clone(prefix[:len(prefix)-1]), "--offline-request-file", path, "--offline-request-sha256", hash),
+	} {
+		cmd := newHostCompletedRetirementCmd()
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "original native request requires an exact absolute FileRef") {
+			t.Fatalf("args %v: %v", args, err)
+		}
+	}
+}
+
+func TestOfflineCodeOnlyExternalRequestMatchesSavedOwnerAndBytes(t *testing.T) {
+	ref := loopruntime.SessionReadbackFileRef{Path: "/original/native/request.json", SHA256: strings.Repeat("a", 64)}
+	plan := offlineCodePlan{Tasks: []offlineCodeTask{{
+		Lease:   admission.MachineSessionLease{ContextID: "bound-context"},
+		Sources: map[string]loopruntime.SessionReadbackFileRef{"original_request": ref},
+	}}}
+	exact := hostOwnerBinding{Request: ref, Current: hostReceipt{ContextID: "bound-context"}}
+	if !offlineCodePlanContainsRequest(plan, exact) {
+		t.Fatal("verified native request missing from its own saved plan")
+	}
+	moved := exact
+	moved.Request.Path = "/different/native/request.json"
+	drifted := exact
+	drifted.Request.SHA256 = strings.Repeat("b", 64)
+	foreign := exact
+	foreign.Current.ContextID = "foreign-context"
+	for _, binding := range []hostOwnerBinding{moved, drifted, foreign} {
+		if offlineCodePlanContainsRequest(plan, binding) {
+			t.Fatalf("foreign request FileRef was accepted: %+v", binding.Request)
+		}
+	}
+}
+
+func TestOfflineCodeOnlyReturnedQuotaRequiresExactExitedResident(t *testing.T) {
+	plan := offlineCodePlan{
+		Resident: admission.Resident{State: "exited", PID: 10, ProcessGroup: 10, Started: "original-start", Released: []string{"second", "first"}},
+		Tasks: []offlineCodeTask{
+			{Lease: admission.MachineSessionLease{ContextID: "first"}},
+			{Lease: admission.MachineSessionLease{ContextID: "second"}},
+		},
+	}
+	raw, err := json.Marshal(map[string]any{"schema": 3, "maximum": admission.DefaultWorkerLimit,
+		"worker_admission_policy": admission.WorkerAdmissionPolicy, "leases": map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyOfflineCodeReturnedQuota(plan, raw); err != nil {
+		t.Fatalf("original already-returned quota did not verify: %v", err)
+	}
+	for _, mutate := range []func(*offlineCodePlan){
+		func(p *offlineCodePlan) { p.Resident.State = "running" },
+		func(p *offlineCodePlan) { p.Resident.Contexts = []string{"first"} },
+		func(p *offlineCodePlan) { p.Resident.Released = []string{"first"} },
+		func(p *offlineCodePlan) { p.Resident.Released = []string{"first", "foreign"} },
+		func(p *offlineCodePlan) { p.Resident.Released = []string{"first", "second", "second"} },
+		func(p *offlineCodePlan) { p.Resident.ConsumerLeases = []admission.ResidentConsumer{{State: "active"}} },
+	} {
+		foreign := plan
+		mutate(&foreign)
+		if err := verifyOfflineCodeReturnedQuota(foreign, raw); err == nil {
+			t.Fatalf("missing original exit or foreign residency matched: %+v", foreign.Resident)
+		}
+	}
+	for _, malformed := range [][]byte{
+		[]byte(strings.Replace(string(raw), `"leases":{}`, `"leases":{"foreign":{}}`, 1)),
+		[]byte(strings.Replace(string(raw), `"leases":{}`, `"leases":null`, 1)),
+		[]byte(strings.Replace(string(raw), `"leases":{}`, `"leases":{"foreign":{}},"leases":{}`, 1)),
+	} {
+		if err := verifyOfflineCodeReturnedQuota(plan, malformed); err == nil {
+			t.Fatalf("unknown or allocated quota matched: %s", malformed)
+		}
+	}
+}
+
 func TestOfflineCodeOnlyOwnsOnlyTheStoppedSandboxInventory(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

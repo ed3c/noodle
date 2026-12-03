@@ -224,6 +224,9 @@ func launchHostGenerationWithSource(ctx context.Context, root, binary, digest st
 	if !ok || prepared.Preparation.ID == "" || prepared.Root != root || prepared.Binary.Path != binary || prepared.Binary.SHA256 != digest {
 		return hostGeneration{}, fmt.Errorf("%w: original resident preparation required before generation effects", admission.ErrDeferred)
 	}
+	if err := verifyOfflineHostGrowth(root); err != nil {
+		return hostGeneration{}, err
+	}
 	// The original Goal producer already fenced this exact lifetime. Carry its
 	// in-process result; the child independently reads the same persisted row.
 	preparation := prepared.Preparation

@@ -73,6 +73,9 @@ func verifyServingResident(ctx context.Context) error {
 			return errors.New("original serving resident generation differs")
 		}
 		if g.Process.PID == os.Getpid() && g.Process.SessionID == id && !g.Process.StartedAt.IsZero() {
+			if err := verifyOfflineHostGrowth(root); err != nil {
+				return err
+			}
 			return verifyGenerationPreparation(root, ref.Path, ref.SHA256, *g.Preparation)
 		}
 		if g.Process.PID != 0 || g.State != "starting" {
@@ -86,6 +89,14 @@ func verifyServingResident(ctx context.Context) error {
 		case <-timer.C:
 		}
 	}
+}
+
+func verifyOfflineHostGrowth(root string) error {
+	budget, err := preparationBudget(root + "/resident")
+	if err != nil {
+		return err
+	}
+	return budget.VerifyOfflineGrowthAllowed(root)
 }
 
 type residentExitWitness struct {

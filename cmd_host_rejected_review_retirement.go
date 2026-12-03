@@ -150,6 +150,9 @@ func runRejectedReviewMaintenance(ctx context.Context, p rejectedReviewReleasePl
 	if offered {
 		return readRejectedReviewMaintenance(p, intent, release)
 	}
+	if err := verifyOfflineHostGrowth(p.OwnerBefore.Current.HostDir); err != nil {
+		return result, err
+	}
 	profile, err := loadSessionObserverProfile(p.Profile.Path, p.Profile)
 	if err != nil {
 		return result, err
@@ -179,6 +182,9 @@ func runRejectedReviewMaintenance(ctx context.Context, p rejectedReviewReleasePl
 	gateway, err := loopruntime.NewOpenShellGateway(residents, budget, profile.Gateway)
 	if err != nil {
 		return result, err
+	}
+	if err := verifyOfflineHostGrowth(p.OwnerBefore.Current.HostDir); err != nil {
+		return result, errors.Join(err, gateway.Close())
 	}
 	if err := saveHostStorageBytes(startMarker, []byte(intent.SHA256)); err != nil {
 		return result, errors.Join(err, gateway.Close())

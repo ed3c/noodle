@@ -61,6 +61,19 @@ func PrepareSourceResidentQuotaReturnV3(original []byte, owner string, contexts 
 	return prepareSourceResidentQuotaReturn(original, owner, contexts, key, sharedQuotaSchema)
 }
 
+// VerifyEmptySourceResidentQuotaV3 reads a quota that the original resident
+// already returned. It does not make a missing native resident exit conclusive.
+func VerifyEmptySourceResidentQuotaV3(raw []byte) error {
+	if err := uniqueCapacityJSON(json.NewDecoder(bytes.NewReader(raw))); err != nil {
+		return err
+	}
+	_, rows, err := sourceQuotaDocument(raw, sharedQuotaSchema)
+	if err != nil || len(rows) != 0 {
+		return errors.Join(errors.New("original shared resident quota is not positively empty"), err)
+	}
+	return nil
+}
+
 func prepareSourceResidentQuotaReturn(original []byte, owner string, contexts []string, key string, schema int) (SourceResidentQuotaReturn, error) {
 	var result SourceResidentQuotaReturn
 	if owner == "" || key == "" || len(contexts) == 0 {

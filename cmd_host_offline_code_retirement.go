@@ -24,7 +24,8 @@ func validOfflineRetirementDigest(value string) bool {
 	return len(value) == 64 && value == strings.ToLower(value) && err == nil
 }
 
-func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance, executable string, tool *archive.FileRef, apply bool, expectedPlan string) (map[string]any, error) {
+func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance, executable string, tool *archive.FileRef,
+	request *loopruntime.SessionReadbackFileRef, apply bool, expectedPlan string) (map[string]any, error) {
 	result := map[string]any{"schema": 1, "owner": "noodle.swap-manager", "status": "refused", "effects": []string{}}
 	if tool == nil {
 		return result, errors.New("offline code-only retirement needs the original Worktrunk executable")
@@ -59,12 +60,20 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 		pool.Active != instance && (pool.Active != "" || generation.State != "exited") {
 		return result, errors.Join(errors.New("original offline Host generation differs"), err)
 	}
+	var external *hostOwnerBinding
+	if request != nil {
+		external, err = readHostOwnerBinding(request.Path)
+		if err != nil || external == nil || external.Request != *request || external.HostRoot != root ||
+			external.Current.HostInstanceID != instance {
+			return result, errors.Join(errors.New("original external native admission request differs"), err)
+		}
+	}
 	intentPath := filepath.Join(generation.Directory, "offline-code-only-intent.json")
 	var plan offlineCodePlan
 	intent, err := loopruntime.ReadSessionReadbackFile(intentPath, &plan)
 	saved := err == nil
 	if os.IsNotExist(err) && selected.Phase == "ready" && pool.Active == instance {
-		plan, err = readOfflineCodePlan(ctx, selected, generation, *tool)
+		plan, err = readOfflineCodePlan(ctx, selected, generation, *tool, external)
 	} else if saved && (plan.Schema != 1 || plan.Root != root || plan.Instance != instance || plan.Goal != goal ||
 		plan.Profile != selected.Profile || plan.Template != selected.Template || plan.Tool != *tool || generation.Preparation == nil ||
 		plan.Preparation != *generation.Preparation || len(plan.Tasks) == 0) {
@@ -72,6 +81,9 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 	}
 	if err != nil {
 		return result, err
+	}
+	if external != nil && !offlineCodePlanContainsRequest(plan, *external) {
+		return result, errors.New("original external native admission is outside the saved offline plan")
 	}
 	planBytes, err := json.Marshal(plan)
 	if err != nil {
@@ -83,6 +95,9 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 	}
 	argv := []string{executable, "host", "retire-completed", "--goal-file", goal.Path, "--expected-host-instance", instance,
 		"--code-only", "--offline", "--worktrunk", tool.Path, "--worktrunk-sha256", tool.SHA256}
+	if request != nil {
+		argv = append(argv, "--offline-request-file", request.Path, "--offline-request-sha256", request.SHA256)
+	}
 	result["plan_sha256"] = digest
 	commits := make([]string, 0, len(plan.Tasks))
 	for _, task := range plan.Tasks {
@@ -119,7 +134,7 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 	if err != nil {
 		return result, err
 	}
-	if err := bindOfflineCodeWorkerSources(ctx, machine, plan, generation, profile, budget); err != nil {
+	if err := bindOfflineCodeWorkerSources(ctx, machine, plan, generation, profile, budget, storagePhase); err != nil {
 		return result, err
 	}
 	if err := verifyOfflineCodeBeforeReclaim(ctx, machine, plan, generation, profile, budget, storagePhase); err != nil {
@@ -177,6 +192,13 @@ func retireOfflineCodeOnlyHost(ctx context.Context, library, goalPath, instance,
 	return offlineCodeRetired(result), nil
 }
 
+func offlineCodePlanContainsRequest(plan offlineCodePlan, native hostOwnerBinding) bool {
+	return slices.ContainsFunc(plan.Tasks, func(task offlineCodeTask) bool {
+		return task.Lease.ContextID == native.Current.ContextID &&
+			task.Sources["original_request"] == native.Request
+	})
+}
+
 func settleOfflineCodeHost(ctx context.Context, machine string, plan offlineCodePlan, intent loopruntime.SessionReadbackFileRef, generation hostGeneration, profile loopruntime.OpenShellProfile, library string, budget *admission.Budget, storagePhase offlineCodeStoragePhase) error {
 	if storagePhase != offlineCodeStoragePending && generation.State != "exited" {
 		return errors.New("original offline Host was not fenced before storage removal")
@@ -226,12 +248,34 @@ func settleOfflineCodeHost(ctx context.Context, machine string, plan offlineCode
 	if err := os.MkdirAll(releaseDir, 0700); err != nil {
 		return err
 	}
-	if err := admission.ReturnSourceResidentQuotaV3(ctx, filepath.Join(plan.Root, "quota"), releaseDir, raw, plan.Quota); err != nil {
+	if plan.Quota.LeaseID != "" {
+		if err := admission.ReturnSourceResidentQuotaV3(ctx, filepath.Join(plan.Root, "quota"), releaseDir, raw, plan.Quota); err != nil {
+			return err
+		}
+	}
+	exit, err := offlineCodeResidentProof(plan, intent, releaseDir, true)
+	if err != nil {
 		return err
 	}
-
+	held, err := admission.ReadMachineHostReservations(machine, plan.Root)
+	if err != nil {
+		return err
+	}
 	for i, task := range plan.Tasks {
 		if task.PreviousSettlement != nil {
+			continue
+		}
+		if task.NeverCreated {
+			if slices.Contains(held, task.Lease.ID) {
+				if err := budget.ReturnUncreatedWorker(task.Lease, offlineCodeUncreatedSources(task, exit), func() error {
+					return verifyOfflineCodeUncreatedWithoutStorage(ctx, plan, profile, task)
+				}); err != nil {
+					return err
+				}
+			}
+			if err := verifyOfflineCodeUncreatedReturn(machine, task, exit); err != nil {
+				return err
+			}
 			continue
 		}
 		proof, err := offlineCodeWorkerProof(plan, intent, checkouts[i], releaseDir, task, true)
@@ -244,10 +288,6 @@ func settleOfflineCodeHost(ctx context.Context, machine string, plan offlineCode
 		if done, err := admission.ReadArchivedCheckoutMachineSettlement(machine, task.Lease, proof); err != nil || !done {
 			return errors.Join(errors.New("original offline worker lease settlement has no exact readback"), err)
 		}
-	}
-	exit, err := offlineCodeResidentProof(plan, intent, releaseDir, true)
-	if err != nil {
-		return err
 	}
 	resident, err := existingRetirementBudget(plan.Root + "/resident")
 	if err != nil {
@@ -270,6 +310,34 @@ func settleOfflineCodeHost(ctx context.Context, machine string, plan offlineCode
 		return errors.Join(errors.New("original offline Goal retirement selection differs"), err)
 	}
 	return publishCodeOnlyGoalRetirement(goalSelectionPath(library, plan.Goal), current)
+}
+
+func verifyOfflineCodeUncreatedWithoutStorage(ctx context.Context, plan offlineCodePlan, profile loopruntime.OpenShellProfile, task offlineCodeTask) error {
+	pool, err := readHostPool(plan.Root)
+	if err != nil {
+		return err
+	}
+	if pool.Active != "" || pool.Generations[plan.Instance].State != "exited" {
+		return errors.New("original never-created worker Host is not fenced")
+	}
+	if err := checkOfflineCodeProcesses(ctx, pool, plan, profile); err != nil {
+		return err
+	}
+	if err := verifyOfflineCodeSources(plan); err != nil {
+		return err
+	}
+	witness, head, err := codeOnlyBranchWitness(ctx, *task.Lease.Binding, task.Control)
+	if err != nil || head != task.SavedHead || loopruntime.SessionReadbackFileRef(witness["unstarted_dispatch"]) != task.Sources["unstarted_dispatch"] ||
+		loopruntime.SessionReadbackFileRef(witness["canonical_snapshot"]) != task.Sources["canonical"] {
+		return errors.Join(errors.New("original never-created worker evidence changed"), err)
+	}
+	if present, err := readCodeOnlyCheckout(ctx, *task.Lease.Binding, task.Control, task.SavedHead); err != nil || present {
+		return errors.Join(errors.New("original never-created worker checkout remains"), err)
+	}
+	if present, err := reclaimOfflineCodeRuntime(plan, false); err != nil || present {
+		return errors.Join(errors.New("original never-created worker runtime storage remains"), err)
+	}
+	return nil
 }
 
 func fenceOfflineCodeHost(plan offlineCodePlan, generation hostGeneration) error {
@@ -303,7 +371,7 @@ func reclaimOfflineCodeCheckout(ctx context.Context, intent loopruntime.SessionR
 	}
 	// The original branch remains available before and after Worktrunk. Nothing
 	// removes an uncommitted, locked or foreign checkout.
-	present, err := readCodeOnlyCheckout(ctx, binding, task.Control, head)
+	present, err := readCodeOnlyCheckoutStatus(ctx, binding, task.Control, head, true)
 	if err != nil {
 		return loopruntime.SessionReadbackFileRef{}, err
 	}
@@ -331,12 +399,12 @@ func reclaimOfflineCodeCheckout(ctx context.Context, intent loopruntime.SessionR
 		if err := verify(); err != nil {
 			return loopruntime.SessionReadbackFileRef{}, err
 		}
-		present, err := readCodeOnlyCheckout(ctx, binding, task.Control, head)
+		present, err := readCodeOnlyCheckoutStatus(ctx, binding, task.Control, head, true)
 		if err != nil || !present {
 			return loopruntime.SessionReadbackFileRef{}, errors.Join(errors.New("original offline checkout changed during removal preparation"), err)
 		}
 		removeErr := worktree.RemoveWithWorktrunk(ctx, tool.Path, task.Control.Repository, binding.WorktreePath, os.Environ())
-		present, err = readCodeOnlyCheckout(ctx, binding, task.Control, head)
+		present, err = readCodeOnlyCheckoutStatus(ctx, binding, task.Control, head, true)
 		if err != nil || present {
 			return loopruntime.SessionReadbackFileRef{}, errors.Join(errors.New("original offline Worktrunk removal is unresolved"), removeErr, err)
 		}

@@ -27,7 +27,9 @@ func offlineCodeRuntimeStaged(plan offlineCodePlan) (bool, error) {
 func reclaimOfflineCodeRuntime(plan offlineCodePlan, apply bool) (bool, error) {
 	sandboxes := make(map[string]bool, len(plan.Tasks))
 	for _, task := range plan.Tasks {
-		sandboxes[task.Session.SandboxID] = true
+		if !task.NeverCreated {
+			sandboxes[task.Session.SandboxID] = true
+		}
 	}
 	return reclaimHostRuntimeWithInventory(plan.Root, plan.Instance, apply, func(root *os.Root, name string) (bool, error) {
 		info, err := root.Lstat(name)

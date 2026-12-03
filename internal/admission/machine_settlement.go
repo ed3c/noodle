@@ -202,6 +202,9 @@ func (p *Permit) BindSession(binding MachineSessionBinding) error {
 			lease.ContextID != binding.ContextID || lease.OrderID != binding.OrderID || lease.Runtime != binding.Runtime {
 			return false, errors.New("original machine session lease differs")
 		}
+		if err := offlineLeaseGrowthAllowed(state, lease); err != nil {
+			return false, err
+		}
 		if lease.Binding != nil {
 			if *lease.Binding != binding {
 				return false, errors.New("original machine session binding changed")

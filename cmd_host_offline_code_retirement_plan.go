@@ -21,6 +21,7 @@ import (
 	"github.com/poteto/noodle/internal/reducer"
 	"github.com/poteto/noodle/internal/state"
 	"github.com/poteto/noodle/internal/statever"
+	"github.com/poteto/noodle/loop"
 	loopruntime "github.com/poteto/noodle/runtime"
 	"github.com/poteto/noodle/worktree"
 	"github.com/poteto/noodle/worktree/archive"
@@ -33,6 +34,7 @@ type offlineCodeTask struct {
 	SavedHead          string
 	Sources            map[string]loopruntime.SessionReadbackFileRef
 	PreviousSettlement *admission.MachineReclamation `json:",omitempty"`
+	NeverCreated       bool                          `json:",omitempty"`
 }
 
 type offlineCodePlan struct {
@@ -48,7 +50,8 @@ type offlineCodePlan struct {
 	Tasks                                                               []offlineCodeTask
 }
 
-func readOfflineCodePlan(ctx context.Context, selected goalHostSelection, generation hostGeneration, tool archive.FileRef) (offlineCodePlan, error) {
+func readOfflineCodePlan(ctx context.Context, selected goalHostSelection, generation hostGeneration, tool archive.FileRef,
+	external *hostOwnerBinding) (offlineCodePlan, error) {
 	root := selected.Root
 	plan := offlineCodePlan{Schema: 1, Root: root, Instance: generation.ID, Goal: selected.Goal, Profile: selected.Profile, Template: selected.Template, Tool: tool}
 	if generation.Preparation == nil || generation.Process.PID <= 0 || generation.Process.SessionID != generation.ID ||
@@ -116,7 +119,11 @@ func readOfflineCodePlan(ctx context.Context, selected goalHostSelection, genera
 	}
 	slices.Sort(keys)
 	for _, key := range keys {
-		task, taskErr := readOfflineCodeTask(ctx, machine, selected, generation, pool.Owners[key], key, tool)
+		var native *hostOwnerBinding
+		if external != nil && external.Original.RequestID == key {
+			native = external
+		}
+		task, taskErr := readOfflineCodeTask(ctx, machine, selected, generation, pool.Owners[key], key, tool, native)
 		if taskErr != nil {
 			return plan, fmt.Errorf("original offline context %s: %w", key, taskErr)
 		}
@@ -129,7 +136,9 @@ func readOfflineCodePlan(ctx context.Context, selected goalHostSelection, genera
 		} else if err := loopruntime.VerifyOfflineArchivedCheckoutCustody(custody, task.Session, task.PreviousSettlement.NativeDeletionOutcome); err != nil {
 			return plan, err
 		}
-		sessions = append(sessions, task.Session)
+		if !task.NeverCreated {
+			sessions = append(sessions, task.Session)
+		}
 		plan.Tasks = append(plan.Tasks, task)
 	}
 	if err := loopruntime.VerifyOfflineCodeOnlySessions(profile, custody, sessions); err != nil {
@@ -147,21 +156,50 @@ func readOfflineCodePlan(ctx context.Context, selected goalHostSelection, genera
 		Leases map[string]json.RawMessage `json:"leases"`
 	}
 	plan.QuotaSource, err = loopruntime.ReadSessionReadbackFile(filepath.Join(root, "quota", "quota.json"), &quota)
-	if err != nil || len(quota.Leases) != 1 {
+	if err != nil || len(quota.Leases) > 1 {
 		return plan, errors.Join(errors.New("original offline Host quota has unaccounted allocations"), err)
 	}
 	raw, err := os.ReadFile(plan.QuotaSource.Path)
-	if err != nil {
-		return plan, err
+	if err != nil || hostDigest(raw) != plan.QuotaSource.SHA256 {
+		return plan, errors.Join(errors.New("original offline quota changed during readback"), err)
 	}
-	plan.Quota, err = admission.PrepareSourceResidentQuotaReturnV3(raw, generation.ID, contexts, plan.Resident.ID)
+	if len(quota.Leases) == 0 {
+		err = verifyOfflineCodeReturnedQuota(plan, raw)
+	} else {
+		plan.Quota, err = admission.PrepareSourceResidentQuotaReturnV3(raw, generation.ID, contexts, plan.Resident.ID)
+	}
 	if err != nil {
 		return plan, err
 	}
 	return plan, verifyOfflineCodeSources(plan)
 }
 
-func readOfflineCodeTask(ctx context.Context, machine string, selected goalHostSelection, generation hostGeneration, owner hostTaskOwner, key string, tool archive.FileRef) (offlineCodeTask, error) {
+func verifyOfflineCodeReturnedQuota(plan offlineCodePlan, raw []byte) error {
+	resident := plan.Resident
+	if resident.State != "exited" || resident.PID <= 0 || resident.ProcessGroup <= 0 ||
+		resident.Started == "" || resident.Error != "" || len(resident.Contexts) != 0 {
+		return errors.New("original offline resident exit is required to read back previously returned quota")
+	}
+	for _, consumer := range resident.ConsumerLeases {
+		if consumer.State != "released" {
+			return errors.New("original offline resident consumer quota is unreturned")
+		}
+	}
+	contexts := make([]string, 0, len(plan.Tasks))
+	for _, task := range plan.Tasks {
+		contexts = append(contexts, task.Lease.ContextID)
+	}
+	released := slices.Clone(resident.Released)
+	slices.Sort(contexts)
+	slices.Sort(released)
+	if len(contexts) == 0 || !slices.Equal(contexts, released) {
+		return errors.New("original offline resident release does not match its exact contexts")
+	}
+	return admission.VerifyEmptySourceResidentQuotaV3(raw)
+}
+
+func readOfflineCodeTask(ctx context.Context, machine string, selected goalHostSelection, generation hostGeneration, owner hostTaskOwner, key string,
+	tool archive.FileRef, native *hostOwnerBinding) (offlineCodeTask, error) {
 	var task offlineCodeTask
 	current := owner.Current
 	if owner.MaintenanceHold != "" || owner.Original.HoldHostRetirement || current.HoldHostRetirement ||
@@ -178,9 +216,11 @@ func readOfflineCodeTask(ctx context.Context, machine string, selected goalHostS
 	if err != nil || input != loopruntime.SessionReadbackFileRef(task.Control.Task) || semantic["github_submission"] != nil || semantic["authorization"] != nil {
 		return task, errors.Join(errors.New("original offline task source or local-only authority differs"), err)
 	}
-	requestPath := filepath.Join(filepath.Dir(input.Path), "owner", "admission", "host-request.json")
-	native, err := readHostOwnerBinding(requestPath)
-	if err != nil || native.Current != current || native.Original.RequestID != key ||
+	if native == nil {
+		requestPath := filepath.Join(filepath.Dir(input.Path), "owner", "admission", "host-request.json")
+		native, err = readHostOwnerBinding(requestPath)
+	}
+	if err != nil || native == nil || native.Current != current || native.Original.RequestID != key ||
 		native.AdmissionBinary.SHA256 != generation.SHA || native.ExecutionBinary.SHA256 != generation.SHA {
 		return task, errors.Join(errors.New("original offline native admission differs"), err)
 	}
@@ -235,23 +275,47 @@ func readOfflineCodeTask(ctx context.Context, machine string, selected goalHostS
 	completed := loopruntime.CompletedSessionBinding{OrderID: binding.OrderID, SessionID: binding.SessionID,
 		WorktreePath: filepath.Join(current.ProjectDir, ".worktrees", attempt.WorktreeName), Provider: stage.Provider, Model: stage.Model, StageIndex: binding.StageIndex, RetryCount: retry}
 	session, dispatch, err := loopruntime.ReadOfflineCodeOnlySession(ctx, runtimeDir, current.ContextID, task.Control.Repository, completed)
-	if err != nil || string(session.OutcomeStatus) != string(attempt.Status) {
-		return task, errors.Join(errors.New("original offline stopped worker receipt differs"), err)
+	task.Sources = native.Sources
+	delete(task.Sources, "host_pool")
+	task.Sources["control"], task.Sources["task"], task.Sources["canonical"] = control, input, stateRef
+	if err != nil {
+		witness, head, unstartedErr := codeOnlyBranchWitness(ctx, binding, task.Control)
+		if unstartedErr != nil || task.PreviousSettlement != nil ||
+			loopruntime.SessionReadbackFileRef(witness["canonical_snapshot"]) != stateRef {
+			return task, errors.Join(errors.New("original offline stopped or never-created worker receipt differs"), err, unstartedErr)
+		}
+		task.NeverCreated, task.SavedHead = true, head
+		task.Sources["unstarted_dispatch"] = loopruntime.SessionReadbackFileRef(witness["unstarted_dispatch"])
+	} else {
+		task.Session, task.Sources["dispatch"] = session, dispatch
+		if string(session.OutcomeStatus) != string(attempt.Status) {
+			if attempt.Status != state.AttemptFailed || session.OutcomeStatus != loopruntime.StatusCompleted {
+				return task, errors.New("original offline stopped worker outcome differs")
+			}
+			history, err := loop.ReadRejectedReviewHistory(runtimeDir, binding.OrderID)
+			if err != nil || history.Head != session.CandidateHead || history.Sources["canonical_snapshot"] != stateRef ||
+				!slices.Equal(history.Attempts, []loop.RejectedReviewAttempt{{StageIndex: binding.StageIndex, AttemptID: binding.AttemptID, SessionID: binding.SessionID}}) {
+				return task, errors.Join(errors.New("original completed worker differs from the rejected review"), err)
+			}
+			task.Sources["rejected_review_events"] = history.Sources["rejected_review_events"]
+		}
 	}
-	task.Session = session
 	if proof := task.PreviousSettlement; proof != nil && (proof.NativeAttemptID != session.NativeAttemptID || proof.SandboxID != session.SandboxID) {
 		return task, errors.New("original prior machine settlement names another VM or attempt")
 	}
 	branch := "refs/heads/" + attempt.WorktreeName
 	raw, err := codeOnlyGit(ctx, task.Control.Repository, "rev-parse", "--verify", "--end-of-options", branch+"^{commit}")
-	task.SavedHead = strings.TrimSpace(string(raw))
-	if err != nil || !codeOnlyCommit.MatchString(task.SavedHead) {
+	savedHead := strings.TrimSpace(string(raw))
+	if err != nil || !codeOnlyCommit.MatchString(savedHead) || task.NeverCreated && savedHead != task.SavedHead {
 		return task, errors.Join(errors.New("original offline branch has no exact committed head"), err)
 	}
-	if _, err := codeOnlyGit(ctx, task.Control.Repository, "merge-base", "--is-ancestor", session.CandidateHead, task.SavedHead); err != nil {
-		return task, errors.Join(errors.New("original offline publication is not preserved on its original branch"), err)
+	task.SavedHead = savedHead
+	if !task.NeverCreated {
+		if _, err := codeOnlyGit(ctx, task.Control.Repository, "merge-base", "--is-ancestor", session.CandidateHead, task.SavedHead); err != nil {
+			return task, errors.Join(errors.New("original offline publication is not preserved on its original branch"), err)
+		}
 	}
-	checkout, err := readCodeOnlyCheckout(ctx, binding, task.Control, task.SavedHead)
+	checkout, err := readCodeOnlyCheckoutStatus(ctx, binding, task.Control, task.SavedHead, true)
 	if err != nil {
 		return task, err
 	}
@@ -263,9 +327,6 @@ func readOfflineCodeTask(ctx context.Context, machine string, selected goalHostS
 			return task, err
 		}
 	}
-	task.Sources = native.Sources
-	delete(task.Sources, "host_pool")
-	task.Sources["control"], task.Sources["task"], task.Sources["canonical"], task.Sources["dispatch"] = control, input, stateRef, dispatch
 	return task, loopruntime.VerifySessionReadbackFiles(task.Sources)
 }
 

@@ -199,6 +199,9 @@ func (b *Budget) BindPreparation(ref PreparationRef, contextID, orderID, runtime
 		if !exists || lease.Preparation == nil || lease.Preparation.SHA256 != ref.SHA256 || lease.Preparation.Source.Purpose != "task-preparation" || !lease.EffectsPossible || lease.Settlement != nil {
 			return false, errors.New("original task preparation missing or unresolved")
 		}
+		if err := offlineLeaseGrowthAllowed(state, lease); err != nil {
+			return false, err
+		}
 		if err := refuseRetiringTaskPreparation(lease.Preparation.Source); err != nil {
 			return false, err
 		}
@@ -251,6 +254,9 @@ func (m *machineCapacity) promotePreparation(ref PreparationRef, contextID, orde
 		original, exists := state.Leases[ref.ID]
 		if !exists || original.Owner != m.owner || original.ContextID != contextID || original.OrderID != orderID || original.Runtime != runtime || original.Preparation == nil || original.Preparation.SHA256 != ref.SHA256 || !original.EffectsPossible || original.Settlement != nil {
 			return false, errors.New("original preparation handoff differs")
+		}
+		if err := offlineLeaseGrowthAllowed(state, original); err != nil {
+			return false, err
 		}
 		if claim.Policy != original.Preparation.Claim.Policy {
 			return false, errors.New("original preparation operator policy changed")
@@ -464,6 +470,9 @@ func (b *Budget) StartPreparationEffects(ref PreparationRef) error {
 		lease, exists := state.Leases[ref.ID]
 		if !exists || lease.Owner != b.machine.owner || lease.Preparation == nil || lease.Preparation.SHA256 != ref.SHA256 || lease.ContextID != "" || lease.Settlement != nil || lease.PreparationClosed != nil {
 			return false, errors.New("original machine preparation effect owner differs")
+		}
+		if err := offlineLeaseGrowthAllowed(state, lease); err != nil {
+			return false, err
 		}
 		if err := refuseManagedSwitchSource(state, lease.Preparation.Source); err != nil {
 			return false, err

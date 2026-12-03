@@ -88,6 +88,7 @@ type MachineSnapshot struct {
 	ObservedCPUs *int `json:"observed_cpus"`
 	Capacity *CapacityPolicy `json:"operator_capacity"`
 	DiskBytes uint64 `json:"held_disk_peak_bytes"`
+	OfflineRetainedDiskBytes uint64 `json:"offline_retained_disk_peak_bytes,omitempty"`
 }
 
 type machineLease struct {
@@ -115,6 +116,8 @@ type machineState struct {
 	Policy string `json:"policy"`
 	Capacity *CapacityPolicy `json:"capacity"`
 	Leases map[string]machineLease `json:"leases"`
+	OfflineRetainedHosts map[string]OfflineRetainedHost `json:"offline_retained_hosts,omitempty"`
+	offlineRetentionVerified map[string]bool
 }
 
 type diskCapacity struct { Volume string; Available uint64 }
@@ -317,12 +320,14 @@ func (m *machineCapacity) access(initialize bool, apply func(*machineState) (boo
 			if volume == "" || size == 0 { return errors.New("machine capacity disk lease corrupt") }
 		}
 	}
+	if err := validateOfflineRetainedHosts(&s); err != nil { return err }
 	if apply != nil {
 		update, e := apply(&s)
 		if e != nil { return e }
 		changed = changed || update
 	}
 	if !changed { return nil }
+	if err := validateOfflineRetainedHosts(&s); err != nil { return err }
 	data, err := json.Marshal(s)
 	if err != nil { return err }
 	if err = m.write(path, data); err != nil { return &machineWriteUncertain{err} }
@@ -380,6 +385,7 @@ func (m *machineCapacity) acquire(id, contextID, orderID, runtime string, c Reso
 // The caller owns the same machine journal lock for lookup, nonce creation,
 // volume observation and reservation. Preparation cannot race worker claims.
 func (m *machineCapacity) reserve(s *machineState, id, contextID, orderID, runtime string, c ResourceClaim, sample Sample, rate float64, rateValid bool, normals int, now time.Time) (bool, error) {
+	if err := offlineGrowthAllowed(s, "", m.owner); err != nil { return false, err }
 		lease := machineLease{ContextID: contextID, OrderID: orderID, Runtime: runtime, Owner: m.owner, Source: c.Source, MemoryBytes: c.MemoryBytes, CPUs: c.CPUs, Disks: map[string]uint64{}}
 		available := map[string]uint64{}
 		for _, path := range c.DiskPaths {
@@ -424,8 +430,9 @@ func (m *machineCapacity) reserve(s *machineState, id, contextID, orderID, runti
 			}
 			return nil
 		}
-		for _, held := range s.Leases {
+		for id, held := range s.Leases {
 			if held.Settlement != nil || held.PreparationClosed != nil { continue }
+			if offlineRetainedLease(s, id, held) { continue }
 			if err := consume(held); err != nil { return false, err }
 		}
 		if err := consume(lease); err != nil { return false, err }
@@ -442,6 +449,7 @@ func (m *machineCapacity) start(id string) error {
 	return m.access(false, func(s *machineState) (bool, error) {
 		lease, exists := s.Leases[id]
 		if !exists || lease.Owner != m.owner { return false, errors.New("original machine lease missing or foreign") }
+		if err := offlineLeaseGrowthAllowed(s, lease); err != nil { return false, err }
 		if lease.EffectsPossible { return false, nil }
 		lease.EffectsPossible = true
 		s.Leases[id] = lease
@@ -649,6 +657,10 @@ func (b *Budget) machineSnapshot() *MachineSnapshot {
 			for _, size := range lease.Disks { peak = max(peak, size) }
 			if peak > math.MaxUint64-s.DiskBytes { return false, errors.New("machine disk capacity totals overflow") }
 			s.DiskBytes += peak
+			if offlineRetainedLease(state, id, lease) {
+				if peak > math.MaxUint64-s.OfflineRetainedDiskBytes { return false, errors.New("machine offline retained disk capacity totals overflow") }
+				s.OfflineRetainedDiskBytes += peak
+			}
 		}
 		return false, nil
 	})

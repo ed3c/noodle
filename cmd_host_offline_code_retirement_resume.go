@@ -86,10 +86,21 @@ func verifyOfflineCodeBeforeReclaim(ctx context.Context, machine string, plan of
 	if err := loopruntime.VerifyRetiredGoalVMStorage(plan.Root, plan.Profile, plan.Template); err != nil {
 		return err
 	}
-	if storagePhase != offlineCodeStorageAbsent {
+	if storagePhase != offlineCodeStorageAbsent || plan.Quota.LeaseID == "" {
 		if err := loopruntime.VerifySessionReadbackFiles(map[string]loopruntime.SessionReadbackFileRef{"original quota": plan.QuotaSource}); err != nil {
 			return err
 		}
+	}
+	if plan.Quota.LeaseID == "" {
+		raw, err := os.ReadFile(plan.QuotaSource.Path)
+		if err != nil || hostDigest(raw) != plan.QuotaSource.SHA256 {
+			return errors.Join(errors.New("original previously returned quota changed"), err)
+		}
+		if err := verifyOfflineCodeReturnedQuota(plan, raw); err != nil {
+			return err
+		}
+	}
+	if storagePhase != offlineCodeStorageAbsent {
 		if err := verifyOfflineCodeVM(plan, profile, storagePhase); err != nil {
 			return err
 		}
@@ -126,7 +137,11 @@ func verifyOfflineCodeBeforeCheckout(ctx context.Context, machine string, plan o
 	if err != nil || ref != plan.Custody {
 		return errors.Join(errors.New("original offline VM custody differs"), err)
 	}
-	if err := loopruntime.VerifyOfflineCodeOnlyStoppedSession(profile, custody, task.Session); err != nil {
+	if task.NeverCreated {
+		if err := verifyOfflineCodeVM(plan, profile, offlineCodeStoragePending); err != nil {
+			return err
+		}
+	} else if err := loopruntime.VerifyOfflineCodeOnlyStoppedSession(profile, custody, task.Session); err != nil {
 		return err
 	}
 	if err := verifyOfflineCodeBranch(ctx, task); err != nil {
@@ -148,7 +163,15 @@ func verifyOfflineCodeVM(plan offlineCodePlan, profile loopruntime.OpenShellProf
 	profile.Gateway.ControlRoot = plan.Root
 	sessions := make([]loopruntime.ColdCompletedSession, 0, len(plan.Tasks))
 	for _, task := range plan.Tasks {
-		sessions = append(sessions, task.Session)
+		if !task.NeverCreated {
+			sessions = append(sessions, task.Session)
+			continue
+		}
+		if task.Lease.Binding == nil || slices.ContainsFunc(custody.Records, func(row loopruntime.OpenShellCustodyRecord) bool {
+			return row.Task.SessionID == task.Lease.Binding.SessionID
+		}) {
+			return errors.New("original never-created worker has native VM custody or incomplete identity")
+		}
 	}
 	if storagePhase == offlineCodeStorageStaged {
 		return loopruntime.VerifyStagedOfflineCodeOnlySessions(profile, custody, sessions, plan.Instance)
@@ -156,13 +179,25 @@ func verifyOfflineCodeVM(plan offlineCodePlan, profile loopruntime.OpenShellProf
 	return loopruntime.VerifyOfflineCodeOnlySessions(profile, custody, sessions)
 }
 
-func bindOfflineCodeWorkerSources(ctx context.Context, machine string, plan offlineCodePlan, generation hostGeneration, profile loopruntime.OpenShellProfile, budget *admission.Budget) error {
+func bindOfflineCodeWorkerSources(ctx context.Context, machine string, plan offlineCodePlan, generation hostGeneration, profile loopruntime.OpenShellProfile,
+	budget *admission.Budget, storagePhase offlineCodeStoragePhase) error {
 	if err := loopruntime.VerifyOpenShellProfileSource(profile, plan.Profile); err != nil {
 		return err
 	}
+	var held []string
+	if storagePhase == offlineCodeStorageAbsent && slices.ContainsFunc(plan.Tasks, func(task offlineCodeTask) bool { return task.NeverCreated }) {
+		var err error
+		held, err = admission.ReadMachineHostReservations(machine, plan.Root)
+		if err != nil {
+			return err
+		}
+	}
+	missingUncreated := func(task offlineCodeTask) bool {
+		return storagePhase == offlineCodeStorageAbsent && task.NeverCreated && !slices.Contains(held, task.Lease.ID)
+	}
 	refs := make([]admission.PreparationRef, 0, len(plan.Tasks))
 	for _, task := range plan.Tasks {
-		if task.PreviousSettlement == nil {
+		if task.PreviousSettlement == nil && !missingUncreated(task) {
 			refs = append(refs, task.Control.Preparation)
 		}
 	}
@@ -171,7 +206,7 @@ func bindOfflineCodeWorkerSources(ctx context.Context, machine string, plan offl
 		return err
 	}
 	for _, task := range plan.Tasks {
-		if task.PreviousSettlement != nil {
+		if task.PreviousSettlement != nil || missingUncreated(task) {
 			continue
 		}
 		preparation := preparations[task.Control.Preparation]
@@ -254,21 +289,21 @@ func verifyOfflineCodeLeasesAndBranches(ctx context.Context, machine string, pla
 		(storagePhase != offlineCodeStorageAbsent && resident.Closed) {
 		return errors.Join(errors.New("original offline resident preparation differs"), err)
 	}
+	expected := offlineCodePendingLeaseIDs(plan)
+	held, err := admission.ReadMachineHostReservations(machine, plan.Root)
+	if err != nil {
+		return err
+	}
 	for _, task := range plan.Tasks {
 		if err := verifyOfflineCodeBranch(ctx, task); err != nil {
 			return err
 		}
-		if task.PreviousSettlement != nil {
+		if task.PreviousSettlement != nil || storagePhase == offlineCodeStorageAbsent && task.NeverCreated && !slices.Contains(held, task.Lease.ID) {
 			continue
 		}
 		if err := budget.VerifyOfflineCodeOnlyWorkerLease(task.Lease); err != nil {
 			return err
 		}
-	}
-	expected := offlineCodePendingLeaseIDs(plan)
-	held, err := admission.ReadMachineHostReservations(machine, plan.Root)
-	if err != nil {
-		return err
 	}
 	if storagePhase == offlineCodeStorageAbsent {
 		for _, id := range held {
@@ -327,6 +362,16 @@ func verifySettledOfflineCodeLeases(ctx context.Context, machine string, plan of
 		if slices.Contains(held, task.Lease.ID) {
 			continue
 		}
+		if task.NeverCreated {
+			exit, err := offlineCodeResidentProof(plan, intent, releaseDir, false)
+			if err != nil {
+				return err
+			}
+			if err := verifyOfflineCodeUncreatedReturn(machine, task, exit); err != nil {
+				return err
+			}
+			continue
+		}
 		proof, err := offlineCodeWorkerProof(plan, intent, checkout, releaseDir, task, false)
 		if err != nil {
 			return err
@@ -343,6 +388,26 @@ func verifySettledOfflineCodeLeases(ctx context.Context, machine string, plan of
 		if done, err := admission.ReadOfflineCodeOnlyResidentClosure(machine, plan.Root+"/resident", plan.Preparation, admission.MachineSettlementFile(exit)); err != nil || !done {
 			return errors.Join(errors.New("original offline resident closure changed during resume"), err)
 		}
+	}
+	return nil
+}
+
+func offlineCodeUncreatedSources(task offlineCodeTask, exit loopruntime.SessionReadbackFileRef) map[string]admission.MachineSettlementFile {
+	return map[string]admission.MachineSettlementFile{
+		"canonical_snapshot": admission.MachineSettlementFile(task.Sources["canonical"]),
+		"unstarted_dispatch": admission.MachineSettlementFile(task.Sources["unstarted_dispatch"]),
+		"resident_exit":      admission.MachineSettlementFile(exit),
+	}
+}
+
+func verifyOfflineCodeUncreatedReturn(machine string, task offlineCodeTask, exit loopruntime.SessionReadbackFileRef) error {
+	if !task.NeverCreated || task.Lease.Binding == nil || task.Lease.ID != task.Lease.ContextID {
+		return errors.New("original offline never-created audit has no exact worker binding")
+	}
+	audit, err := admission.ReadReturnedUncreatedWorker(machine, task.Lease.Owner, task.Lease.ContextID, task.Control.ControlRoot)
+	if err != nil || audit.Binding() != *task.Lease.Binding || audit.Preparation().Reference != task.Control.Preparation ||
+		!reflect.DeepEqual(audit.Sources, offlineCodeUncreatedSources(task, exit)) {
+		return errors.Join(errors.New("original offline never-created worker return does not match"), err)
 	}
 	return nil
 }

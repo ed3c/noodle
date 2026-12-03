@@ -242,6 +242,9 @@ func archivedRetirementBudget(p archivedCheckoutRetirement, s archivedCheckoutSo
 
 func runArchivedMaintenance(ctx context.Context, p archivedCheckoutRetirement, intent loopruntime.SessionReadbackFileRef, s archivedCheckoutSource,
 	sources map[string]loopruntime.SessionReadbackFileRef) error {
+	if err := verifyOfflineHostGrowth(s.binding.HostRoot); err != nil {
+		return err
+	}
 	directory := intent.Path + ".maintenance"
 	if err := os.MkdirAll(directory, 0700); err != nil {
 		return err
@@ -269,6 +272,9 @@ func runArchivedMaintenance(ctx context.Context, p archivedCheckoutRetirement, i
 		return err
 	}
 	opened := gateway.AcquireArchivedCheckoutMaintenance(ctx, s.profile, maintContext, p.sessions(), sources, func() error {
+		if err := verifyOfflineHostGrowth(s.binding.HostRoot); err != nil {
+			return err
+		}
 		return saveHostStorageBytes(intent.Path+".maintenance-offer", []byte(intent.SHA256))
 	})
 	rows, err = residents.Snapshot()

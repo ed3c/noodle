@@ -60,6 +60,9 @@ func (b *Budget) BeginPreparationWait(ref PreparationRef, contextID, orderID str
 			!preparationCanWait(lease) || lease.Preparation.SHA256 != ref.SHA256 {
 			return false, errors.New("original preparation wait binding differs or has worker effects")
 		}
+		if err := offlineLeaseGrowthAllowed(state, lease); err != nil {
+			return false, err
+		}
 		if err := verifyPreparationWaitSources(lease, sources); err != nil {
 			return false, err
 		}
