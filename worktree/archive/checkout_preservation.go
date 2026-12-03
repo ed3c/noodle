@@ -305,20 +305,6 @@ func checkInventory(r CheckoutRequest, s Source) ([]byte, error) {
 	return raw, nil
 }
 
-// VerifyCheckoutInventory qualifies the Test Owner evidence against the exact Git registration.
-func VerifyCheckoutInventory(r CheckoutRequest) error {
-	c, err := checkoutConfig(r)
-	if err != nil {
-		return err
-	}
-	source, err := inspectCheckout(c, r)
-	if err != nil {
-		return err
-	}
-	_, err = checkInventory(r, source)
-	return err
-}
-
 func checkCheckoutDisposition(r CheckoutRequest, s Source, t Tree) error {
 	known := map[string]CheckoutDisposition{}
 	for _, d := range r.Ignored {
