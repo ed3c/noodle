@@ -85,6 +85,66 @@ func TestControlRetirementWorktrunkReadback(t *testing.T) {
 	}
 }
 
+func TestControlRetirementWithABareCommonRepository(t *testing.T) {
+	tool := os.Getenv("NOODLE_TEST_WORKTRUNK")
+	if tool == "" {
+		t.Skip("set NOODLE_TEST_WORKTRUNK to the pinned Worktrunk executable")
+	}
+	ctx := t.Context()
+	root := canonicalRetirementTemp(t)
+	source, common := filepath.Join(root, "source"), filepath.Join(root, "common.git")
+	repository, checkout := filepath.Join(root, "repository"), filepath.Join(root, "checkout")
+	run := func(dir, binary string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, binary, args...)
+		cmd.Dir = dir
+		raw, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %q: %v: %s", binary, args, err, raw)
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	run(root, "git", "init", "-q", "-b", "main", source)
+	run(source, "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Preserve fixture base", "--allow-empty")
+	run(root, "git", "clone", "--bare", source, common)
+	run(common, "git", "worktree", "add", "-b", "source-carrier", repository, "main")
+	run(common, "git", "worktree", "add", "-b", "noodle-control-test", checkout, "main")
+	control := worktree.TaskControl{
+		Repository: repository, ControlRoot: checkout, Branch: "noodle-control-test",
+		Head: run(source, "git", "rev-parse", "HEAD"),
+	}
+	const template = `{{ {"path":worktree_path,"branch":branch,"primary":primary_worktree_path} | tojson }}`
+	var observed struct{ Result string }
+	var layout struct{ Primary json.RawMessage }
+	raw := run(checkout, tool, "step", "eval", "--format", "json", template)
+	if json.Unmarshal([]byte(raw), &observed) != nil || json.Unmarshal([]byte(observed.Result), &layout) != nil || string(layout.Primary) != "null" {
+		t.Fatalf("expected no primary checkout from Worktrunk: %s", raw)
+	}
+	t.Run("exact clean linked checkout", func(t *testing.T) {
+		if present, err := readRetiringControlCheckout(ctx, control, tool); !present || err != nil {
+			t.Fatal("linked checkout in bare common repository was not observed", present, err)
+		}
+	})
+	t.Run("untracked work stays protected", func(t *testing.T) {
+		progress := filepath.Join(checkout, "work-in-progress")
+		if err := os.WriteFile(progress, []byte("preserve"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(progress)
+		if present, err := readRetiringControlCheckout(ctx, control, tool); present || err == nil {
+			t.Fatal("untracked work was accepted", present, err)
+		}
+	})
+	t.Run("checkout from another repository is refused", func(t *testing.T) {
+		run(source, "git", "branch", control.Branch, control.Head)
+		foreign := control
+		foreign.Repository = source
+		if present, err := readRetiringControlCheckout(ctx, foreign, tool); present || err == nil {
+			t.Fatal("foreign common repository was accepted", present, err)
+		}
+	})
+}
+
 func TestHistoricalEmptyHostRetiresWithOnlyItsSettledControlReceipt(t *testing.T) {
 	testHostRetirementWithSettledControl(t, false)
 }
