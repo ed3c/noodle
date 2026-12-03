@@ -198,6 +198,16 @@ func saveEmptyRetirementGoalPhase(path string, original []byte, historicalRoot, 
 		if err = json.Unmarshal(current, &row); err != nil {
 			return err
 		}
+		// A previously current preimage can also include older history. The
+		// successor retains those rows separately; this retirement owns one row.
+		var before map[string]json.RawMessage
+		if err = json.Unmarshal(original, &before); err != nil {
+			return err
+		}
+		delete(before, "previous")
+		if original, err = json.Marshal(before); err != nil {
+			return err
+		}
 	}
 	if !sameEmptyRetirementSelection(original, current) {
 		return errors.New("original empty retirement Goal selection changed")
@@ -493,7 +503,7 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 	if err != nil {
 		return fail(err)
 	}
-	defer goalLock.Close()
+	defer func() { goalLock.Close() }()
 	lockedSelection, lockedHistory, err := readRetirementGoalSelection(ownerRoot, goal, native.expectedInstance)
 	if err != nil || lockedHistory != historical || !reflect.DeepEqual(lockedSelection, selected) {
 		return fail(errors.New("original empty retirement Goal selection changed before admission"))
@@ -732,6 +742,11 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 			return fail(err)
 		}
 	}
+	if native.completedCLI {
+		// An already-fenced Host owns only its original row while it exits.
+		goalLock.Close()
+		goalLock = nil
+	}
 	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for {
@@ -746,6 +761,37 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 		}
 		absent, absenceErr := native.absent(generation.Process)
 		if absenceErr == nil && absent && currentGeneration.ResidentExit != nil {
+			if goalLock == nil {
+				goalLock, err = lockfile.Acquire(wait, selectionPath+".lock")
+				if err != nil {
+					return fail(err)
+				}
+				candidate, moved, e := readRetirementGoalSelection(ownerRoot, goal, generation.ID)
+				if e != nil || candidate.Root != root || (candidate.Phase != "retiring" && candidate.Phase != "retired") ||
+					!matchesRetirementGoalSelection(before, selectionPath, candidate, moved) {
+					return fail(errors.New("original fenced retirement selection changed"))
+				}
+				var currentJournal emptyHostRetirementJournal
+				if _, e = loopruntime.ReadSessionReadbackFile(journalPath, &currentJournal); e != nil || currentJournal != journal {
+					observed, err := retireEmptyGoalHost(ctx, ownerRoot, goalFile, false, native)
+					observed["effects"], observed["effects_possible"] = result["effects"], true
+					return observed, err
+				}
+				if moved {
+					historicalRoot = root
+				}
+				current, currentGeneration, e = emptyRetirementPool(root, candidate, true)
+				if e != nil {
+					return fail(e)
+				}
+				_, commits, e := readSettledRetirementExit(ctx, root, current, currentGeneration, budget, native, intent, journal)
+				if e == nil {
+					e = checkSettledRetirementScope(current.Owners, commits, native.expectedSettledCommit, true)
+				}
+				if e != nil {
+					return fail(e)
+				}
+			}
 			if err = verifyRetiredTaskControlEvidence(root, verifiedControls); err != nil {
 				return fail(err)
 			}

@@ -81,6 +81,37 @@ func matchesRetirementGoalSelection(original []byte, selectionPath string, selec
 	return reflect.DeepEqual(before, selected)
 }
 
+func retiringGoalHandoff(ownerRoot string, selected goalHostSelection) error {
+	root := selected.Root
+	if canonical, err := filepath.EvalSymlinks(root); err != nil || canonical != root || filepath.Dir(root) != filepath.Join(ownerRoot, "h") {
+		return errors.New("original retiring Host root differs")
+	}
+	var journal emptyHostRetirementJournal
+	if _, err := loopruntime.ReadSessionReadbackFile(filepath.Join(root, "empty-retirement.json"), &journal); err != nil ||
+		journal.Schema != 1 || (journal.Phase != "prepared" && journal.Phase != "fenced") {
+		return errors.New("original retiring Host journal is missing or differs")
+	}
+	var intent emptyHostRetirementIntent
+	ref, err := loopruntime.ReadSessionReadbackFile(filepath.Join(root, "empty-retirement-intent.json"), &intent)
+	if err != nil || ref != journal.Intent || intent.Schema != 1 || intent.Goal != selected.Goal {
+		return errors.New("original retiring Host intent differs")
+	}
+	var before goalHostSelection
+	ref, err = loopruntime.ReadSessionReadbackFile(filepath.Join(root, "empty-retirement-goal-before.json"), &before)
+	if err != nil || ref != intent.Selection || before.Phase != "ready" || !reflect.DeepEqual(before, intent.Selected) {
+		return errors.New("original retiring Goal preimage differs")
+	}
+	before.Phase = selected.Phase
+	if !reflect.DeepEqual(before, selected) {
+		return errors.New("original retiring Goal selection changed")
+	}
+	pool, generation, err := emptyRetirementPool(root, selected, intent.OwnersSHA != "")
+	if err != nil || !sameRetirementGeneration(generation, intent.Generation) || journal.Phase == "fenced" && pool.Active != "" {
+		return errors.Join(errors.New("original retiring Host generation differs"), err)
+	}
+	return nil
+}
+
 func newHostCompletedRetirementCmd() *cobra.Command {
 	var goal, expected, expectedCommit, request, expectedAttempt, expectedSession string
 	var worktrunkPath, worktrunkSHA, offlineRequestPath, offlineRequestSHA string

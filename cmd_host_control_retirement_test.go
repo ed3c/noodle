@@ -199,7 +199,7 @@ func testHostRetirementWithSettledControl(t *testing.T, legacySelfGoal bool) {
 		sourceTask["goal_source"] = goalPath
 	}
 	save(taskFile, sourceTask)
-	owner, _, residentBudget, h, native := emptyRetirementControllerFixtureAt(t, "none", root, goalPath, template, binary)
+	owner, _, residentBudget, h, native := emptyRetirementControllerFixtureAt(t, "none", root, goalPath, template, binary, "")
 	native.pinnedCLI, native.expectedInstance = true, h.instanceID
 	goal, err := loopruntime.ReadSessionReadbackFile(goalPath, nil)
 	if err != nil {

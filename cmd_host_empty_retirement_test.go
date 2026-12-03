@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,10 +26,10 @@ import (
 func emptyRetirementControllerFixture(t *testing.T, fault string) (string, string, *admission.Budget, *noodleHost, emptyHostRetirementNative) {
 	t.Helper()
 	root, goal, template, binary := goalHostFixture(t)
-	return emptyRetirementControllerFixtureAt(t, fault, root, goal, template, binary)
+	return emptyRetirementControllerFixtureAt(t, fault, root, goal, template, binary, "")
 }
 
-func emptyRetirementControllerFixtureAt(t *testing.T, fault, root, goal, template, binary string) (string, string, *admission.Budget, *noodleHost, emptyHostRetirementNative) {
+func emptyRetirementControllerFixtureAt(t *testing.T, fault, root, goal, template, binary, operation string) (string, string, *admission.Budget, *noodleHost, emptyHostRetirementNative) {
 	t.Helper()
 	isolatedGoalTemplatePath(t, root)
 	owner := filepath.Join(root, "owner")
@@ -61,6 +62,14 @@ func emptyRetirementControllerFixtureAt(t *testing.T, fault, root, goal, templat
 	source := admission.PreparationSource{Purpose: "host-resident", Bindings: map[string]string{
 		"host_root": host, "native_root": owner, "goal_path": goalRef.Path, "goal_sha256": goalRef.SHA256,
 		"binary_path": binaryRef.Path, "binary_sha256": binaryRef.SHA256, "template_path": materialized.Template.Path, "template_sha256": materialized.Template.SHA256, "template_policy": materialized.TemplatePolicySHA256}}
+	if operation != "" {
+		operationRef, err := loopruntime.ReadSessionReadbackFile(operation, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		selected.Operation = &operationRef
+		source.Bindings["operation_path"], source.Bindings["operation_sha256"] = operationRef.Path, operationRef.SHA256
+	}
 	ref, err := b.PrepareMachineResources(context.Background(), source, claim, hostShutdownTestSampler{})
 	if err != nil {
 		t.Fatal(err)
@@ -802,5 +811,202 @@ func TestCompletedHostRetirementWaitsForExitAfterSocketEOF(t *testing.T) {
 	if err != nil || !sawEOF || result["status"] != "retired" ||
 		result["lease_returned"] != true || budget.Snapshot().MachineCapacity.Leases != 0 {
 		t.Fatal("automatic retirement lost the original exit race", result, err)
+	}
+}
+
+func TestHostGoalDistinctOperationContinuesWhileOriginalRetires(t *testing.T) {
+	root, goal, template, binary := goalHostFixture(t)
+	oldOperation := filepath.Join(root, "old-operation.json")
+	newOperation := filepath.Join(root, "new-operation.json")
+	newBinary := filepath.Join(root, "new-noodle")
+	for path, content := range map[string]string{
+		oldOperation: "original operation",
+		newOperation: "next operation",
+		newBinary:    "next release",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner, _, budget, host, native := emptyRetirementControllerFixtureAt(
+		t, "missing-witness", root, goal, template, binary, oldOperation,
+	)
+	head := settleRetirementFixtureWorker(t, host, budget)
+	native.expectedSettledCommit = head
+	goalRef, err := loopruntime.ReadSessionReadbackFile(goal, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selectionPath := goalSelectionPath(owner, goalRef)
+	readSelection := func() goalHostSelection {
+		t.Helper()
+		var selected goalHostSelection
+		if _, err := loopruntime.ReadSessionReadbackFile(selectionPath, &selected); err != nil {
+			t.Fatal(err)
+		}
+		return selected
+	}
+	selection := readSelection()
+	older := selection
+	older.Root = filepath.Join(owner, "h", "older")
+	older.Phase, older.Operation = "retired", nil
+	if err := os.MkdirAll(older.Root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	selection.Previous = []goalHostSelection{older}
+	if err := saveGoalHostSelection(selectionPath, selection); err != nil {
+		t.Fatal(err)
+	}
+	oldResources := native.rpc
+	native.rpc = func(ctx context.Context, dir string, request hostRequest) (json.RawMessage, error) {
+		pool, err := readHostPool(host.controlRoot())
+		if err != nil {
+			return nil, err
+		}
+		if pool.Active == "" {
+			return nil, errors.New("the original post-fence response was lost")
+		}
+		return oldResources(ctx, dir, request)
+	}
+	interrupted, err := retireCompletedGoalHost(t.Context(), owner, goal, host.instanceID, host.binaryPath, true, native)
+	if err == nil || interrupted["status"] != "unknown" || readSelection().Phase != "retiring" ||
+		budget.Snapshot().MachineCapacity.Leases != 1 {
+		t.Fatal("original interrupted retirement did not preserve its resident reservation", interrupted, err)
+	}
+	native.rpc = func(context.Context, string, hostRequest) (json.RawMessage, error) {
+		t.Fatal("original Host was called during detached retirement")
+		return nil, nil
+	}
+	journalPath := filepath.Join(host.controlRoot(), "empty-retirement.json")
+	var originalJournal emptyHostRetirementJournal
+	if _, err = loopruntime.ReadSessionReadbackFile(journalPath, &originalJournal); err != nil || originalJournal.Phase != "prepared" {
+		t.Fatal("original prepared retirement checkpoint unavailable", originalJournal, err)
+	}
+	server := &goalHostFixtureServer{}
+	launch := server.launch(t)
+	before := readSelection()
+	reject := func(operation string) {
+		t.Helper()
+		if got, err := ensureFixtureGoalHost(t.Context(), owner, goal, template, newBinary, operation, launch); err == nil ||
+			server.launches != 0 || !reflect.DeepEqual(readSelection(), before) {
+			t.Fatal("unproven handoff changed the original selection", got, err)
+		}
+	}
+	reject(oldOperation)
+	if err = os.Remove(journalPath); err != nil {
+		t.Fatal(err)
+	}
+	reject(newOperation)
+	foreign := originalJournal
+	foreign.Intent.SHA256 = strings.Repeat("f", 64)
+	if err = saveEmptyHostRetirement(journalPath, foreign); err != nil {
+		t.Fatal(err)
+	}
+	reject(newOperation)
+	if err = saveEmptyHostRetirement(journalPath, originalJournal); err != nil {
+		t.Fatal(err)
+	}
+
+	next, err := ensureFixtureGoalHost(t.Context(), owner, goal, template, newBinary, newOperation, launch)
+	if err != nil || next.Status != "ready" || next.HostRoot == host.controlRoot() || next.Noodle.Path != newBinary || server.launches != 1 {
+		t.Fatal("next operation could not start a fresh Host during original retirement", next, err)
+	}
+	selected := readSelection()
+	original := before
+	original.Previous = nil
+	if !reflect.DeepEqual(selected.Previous, []goalHostSelection{older, original}) ||
+		budget.Snapshot().MachineCapacity.Leases != 1 {
+		t.Fatal("successor selection changed original retirement evidence or returned the old lease", selected)
+	}
+	if _, err = ensureFixtureGoalHost(t.Context(), owner, goal, template, newBinary, oldOperation, launch); err == nil || server.launches != 1 {
+		t.Fatal("old operation restarted after successor selection", err)
+	}
+	if again, err := ensureFixtureGoalHost(t.Context(), owner, goal, template, newBinary, newOperation, launch); err != nil ||
+		again.HostRoot != next.HostRoot || server.launches != 1 {
+		t.Fatal("successor operation was not idempotent", again, err)
+	}
+
+	if err = host.saveResidentExitWitness(); err != nil {
+		t.Fatal(err)
+	}
+	native.absent = func(procx.ProcessRecord) (bool, error) { return true, nil }
+	completed, err := retireCompletedGoalHost(t.Context(), owner, goal, host.instanceID, host.binaryPath, true, native)
+	if err != nil || completed["status"] != "retired" || completed["lease_returned"] != true ||
+		!reflect.DeepEqual(completed["commits"], []string{head}) || budget.Snapshot().MachineCapacity.Leases != 0 {
+		t.Fatal("original historical retirement could not continue after successor launch", completed, err)
+	}
+	selected.Previous[1].Phase = "retired"
+	if after := readSelection(); !reflect.DeepEqual(after, selected) {
+		t.Fatal("historical retirement modified the successor or unrelated historical selection", after)
+	}
+}
+
+func TestHostGoalCanDispatchDuringOriginalExitWait(t *testing.T) {
+	root, goal, template, binary := goalHostFixture(t)
+	owner, _, budget, host, native := emptyRetirementControllerFixtureAt(
+		t, "missing-witness", root, goal, template, binary, "",
+	)
+	head := settleRetirementFixtureWorker(t, host, budget)
+	native.expectedSettledCommit = head
+	operation := filepath.Join(root, "next-operation.json")
+	if err := os.WriteFile(operation, []byte("next independent operation"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	journalPath := filepath.Join(host.controlRoot(), "empty-retirement.json")
+	waiting, finished := make(chan struct{}, 1), make(chan struct{})
+	var kernelExited atomic.Bool
+	native.absent = func(procx.ProcessRecord) (bool, error) {
+		var journal emptyHostRetirementJournal
+		if _, err := loopruntime.ReadSessionReadbackFile(journalPath, &journal); err == nil && journal.Phase == "fenced" {
+			select {
+			case waiting <- struct{}{}:
+			default:
+			}
+		}
+		return kernelExited.Load(), nil
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer func() {
+		cancel()
+		<-finished
+	}()
+	var result map[string]any
+	var effectErr error
+	go func() {
+		defer close(finished)
+		result, effectErr = retireCompletedGoalHost(ctx, owner, goal, host.instanceID, host.binaryPath, true, native)
+	}()
+	select {
+	case <-waiting:
+	case <-finished:
+		t.Fatal("original retirement ended before its exit wait", result, effectErr)
+	case <-time.After(15 * time.Second):
+		t.Fatal("original retirement did not enter its exit wait")
+	}
+	server := &goalHostFixtureServer{}
+	admissionCtx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	next, err := ensureFixtureGoalHost(admissionCtx, owner, goal, template, binary, operation, server.launch(t))
+	if err != nil || next.Status != "ready" || next.HostRoot == host.controlRoot() || server.launches != 1 ||
+		budget.Snapshot().MachineCapacity.Leases != 1 {
+		t.Fatal("next operation depended on the original process exiting first", next, err)
+	}
+	select {
+	case <-finished:
+		t.Fatal("original retirement ended before its exit witness", result, effectErr)
+	default:
+	}
+	if err = host.saveResidentExitWitness(); err != nil {
+		t.Fatal(err)
+	}
+	kernelExited.Store(true)
+	select {
+	case <-finished:
+		if effectErr != nil || result["status"] != "retired" || result["lease_returned"] != true ||
+			budget.Snapshot().MachineCapacity.Leases != 0 {
+			t.Fatal("original retirement did not finish separately", result, effectErr)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("original retirement did not consume its final witness")
 	}
 }
