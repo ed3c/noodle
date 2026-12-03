@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -41,6 +42,7 @@ type emptyHostRetirementJournal struct {
 }
 
 type emptyHostRetirementNative struct {
+	completedCLI          bool
 	pinnedCLI             bool
 	settled               bool
 	expectedInstance      string
@@ -334,7 +336,7 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 	if historical {
 		historicalRoot = root
 	}
-	readExisting := pinned || historical
+	readExisting := pinned || historical || native.completedCLI
 	if canonical, e := filepath.EvalSymlinks(root); e != nil || canonical != root || !filepath.IsAbs(root) {
 		return fail(errors.New("original empty Host root is not canonical"))
 	}
@@ -369,13 +371,14 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 		}
 		return map[string]any{"owner": result["owner"], "operation": verb, "argv": argv}
 	}
-	if !historical && !pinned {
+	if !readExisting {
 		result["next"] = next(true)
 	}
 	journalPath, intentPath := filepath.Join(root, "empty-retirement.json"), filepath.Join(root, "empty-retirement-intent.json")
 	var journal emptyHostRetirementJournal
 	_, journalErr := loopruntime.ReadSessionReadbackFile(journalPath, &journal)
-	if historical && (selected.Phase == "retired" && (journalErr != nil || journal.Phase != "retired") ||
+	if historical && (selected.Phase == "retired" && (journalErr != nil || journal.Phase != "retired" &&
+		(!native.completedCLI || journal.Phase != "fenced")) ||
 		selected.Phase == "retiring" && journalErr != nil) {
 		return fail(errors.New("historical Host retirement journal is missing or differs"))
 	}
@@ -406,7 +409,9 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 			result["status"], result["effects_possible"] = "unknown", true
 		}
 	}
-	if !apply || readExisting && journalErr == nil {
+	resume := native.completedCLI && journalErr == nil && journal.Phase != "retired" &&
+		(selected.Phase == "retiring" || selected.Phase == "retired")
+	if !apply || readExisting && journalErr == nil && !resume {
 		if journalErr == nil {
 			if journal.Phase != "prepared" {
 				budget, e := native.budget(root)
@@ -427,6 +432,20 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 				result["process_group_absent"], result["lease_returned"], result["resident_exit"] = true, true, witness
 			}
 			result["status"], result["journal"] = journal.Phase, journal
+			if resume {
+				pool, generation, e := emptyRetirementPool(root, selected, true)
+				if e != nil {
+					return fail(e)
+				}
+				budget, e := native.budget(root)
+				if e != nil {
+					return fail(e)
+				}
+				if _, commits, e := readSettledRetirementExit(ctx, root, pool, generation, budget, native, savedIntent, journal); e == nil &&
+					checkSettledRetirementScope(pool.Owners, commits, native.expectedSettledCommit, true) == nil {
+					result["resume_ready"], result["commits"] = true, commits
+				}
+			}
 			if pinned && journal.Phase != "retired" {
 				result["next"] = next(false)
 			}
@@ -479,7 +498,12 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 	if err != nil || lockedHistory != historical || !reflect.DeepEqual(lockedSelection, selected) {
 		return fail(errors.New("original empty retirement Goal selection changed before admission"))
 	}
-	if readExisting {
+	if resume {
+		var current emptyHostRetirementJournal
+		if _, e := loopruntime.ReadSessionReadbackFile(journalPath, &current); e != nil || current != journal {
+			return retireEmptyGoalHost(ctx, ownerRoot, goalFile, false, native)
+		}
+	} else if readExisting {
 		if _, err = os.Lstat(journalPath); err == nil {
 			return retireEmptyGoalHost(ctx, ownerRoot, goalFile, false, native)
 		} else if !os.IsNotExist(err) {
@@ -545,7 +569,11 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 	var ownersSHA string
 	if native.settled {
 		var commits []string
-		contexts, commits, err = readSettledRetirement(ctx, root, generation, pool.Owners, budget)
+		if resume {
+			contexts, commits, err = readSettledRetirementExit(ctx, root, pool, generation, budget, native, savedIntent, journal)
+		} else {
+			contexts, commits, err = readSettledRetirement(ctx, root, generation, pool.Owners, budget)
+		}
 		if err != nil {
 			return fail(err)
 		}
@@ -613,11 +641,14 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 	if ownersSHA != intent.OwnersSHA {
 		return fail(errors.New("original retirement owner history changed"))
 	}
+	if resume {
+		result["status"], result["effects_possible"] = "unknown", true
+	}
 	before, err := os.ReadFile(intent.Selection.Path)
 	if err != nil || hostDigest(before) != intent.Selection.SHA256 {
 		return fail(errors.New("original empty retirement Goal preimage changed"))
 	}
-	if selected.Phase != "retired" {
+	if !resume && selected.Phase != "retired" {
 		if err = verifyRetiredTaskControlEvidence(root, verifiedControls); err != nil {
 			return fail(err)
 		}
@@ -628,7 +659,7 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 	}
 	result["effects"] = []string{"original_goal_retirement_fence"}
 	fence := admission.EmptyResidentRetirementFence{HostRoot: root, Generation: generation.ID, Intent: admission.MachineSettlementFile(journal.Intent), Inventory: admission.MachineSettlementFile(intent.Inventory)}
-	if err = budget.FenceSettledResidentPreparation(*generation.Preparation, fence, intent.SettledOwners, func(source admission.PreparationSource) error {
+	verifyFenceSource := func(source admission.PreparationSource) error {
 		if source.Bindings["host_root"] != root || source.Bindings["native_root"] != ownerRoot || source.Bindings["binary_path"] != generation.Binary || source.Bindings["binary_sha256"] != generation.SHA || source.Bindings["goal_path"] != goal.Path || source.Bindings["goal_sha256"] != goal.SHA256 || source.Bindings["template_path"] != selected.Template.Path || source.Bindings["template_sha256"] != selected.Template.SHA256 || source.Bindings["template_policy"] != intent.TemplatePolicy {
 			return errors.New("original empty resident Goal source differs")
 		}
@@ -654,8 +685,11 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 			return errors.New("original empty Host kernel generation changed before fencing")
 		}
 		return nil
-	}); err != nil {
-		return fail(err)
+	}
+	if !resume {
+		if err = budget.FenceSettledResidentPreparation(*generation.Preparation, fence, intent.SettledOwners, verifyFenceSource); err != nil {
+			return fail(err)
+		}
 	}
 	result["effects"] = []string{"original_goal_retirement_fence", "original_resident_machine_fence"}
 	if pool.Active == generation.ID {
@@ -680,22 +714,29 @@ func retireEmptyGoalHost(ctx context.Context, ownerRoot, goalFile string, apply 
 	// unknown and makes the next empty check refuse; it is never deleted.
 	poolLock.Close()
 	locked = false
-	if _, identity, e := residentRetirementResources(ctx, root, generation, native, native.settled); e == nil {
-		if !intent.Native.SameGeneration(identity) {
-			return fail(errors.New("original empty Host kernel generation changed"))
+	// The completed Host may close its socket before the kernel reports group
+	// exit. EOF only permits waiting for the original terminal witness below.
+	if !resume {
+		if _, identity, e := residentRetirementResources(ctx, root, generation, native, native.settled); e == nil {
+			if !intent.Native.SameGeneration(identity) {
+				return fail(errors.New("original empty Host kernel generation changed"))
+			}
+		} else if absent, absenceErr := native.absent(generation.Process); absenceErr != nil ||
+			!absent && (!native.completedCLI || !errors.Is(e, io.EOF)) {
+			return fail(fmt.Errorf("original empty retirement barrier pending; only readback is legal: %w", e))
 		}
-	} else if absent, absenceErr := native.absent(generation.Process); absenceErr != nil || !absent {
-		return fail(fmt.Errorf("original empty retirement barrier pending; only readback is legal: %w", e))
 	}
-	journal.Phase = "fenced"
-	if err = saveEmptyHostRetirement(journalPath, journal); err != nil {
-		return fail(err)
+	if journal.Phase != "fenced" {
+		journal.Phase = "fenced"
+		if err = saveEmptyHostRetirement(journalPath, journal); err != nil {
+			return fail(err)
+		}
 	}
 	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	for {
 		current, currentGeneration, e := emptyRetirementPool(root, selected, native.settled)
-		if e != nil || current.Active != "" {
+		if e != nil || current.Active != "" || currentGeneration.Process != generation.Process {
 			return fail(errors.New("original empty retirement fenced pool changed"))
 		}
 		if native.settled {

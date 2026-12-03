@@ -205,7 +205,7 @@ func retireCompletedGoalHost(ctx context.Context, root, goalFile, expected, exec
 	if native.expectedSettledCommit != "" && !codeOnlyCommit.MatchString(native.expectedSettledCommit) {
 		return fail(errors.New("original settled commit is invalid"))
 	}
-	native.settled, native.expectedInstance = true, expected
+	native.completedCLI, native.settled, native.expectedInstance = true, true, expected
 	actor, err := retireEmptyGoalHost(ctx, root, goalFile, false, native)
 	result["native_retirement"] = actor
 	if err != nil {
@@ -238,12 +238,13 @@ func retireCompletedGoalHost(ctx context.Context, root, goalFile, expected, exec
 	native.expectedInstance = instance
 
 	phase := actor["status"]
-	if phase == "prepared" || phase == "fenced" {
+	pending := phase == "prepared" || phase == "fenced"
+	if pending && actor["resume_ready"] != true {
 		result["status"] = "unknown"
 		result["next"] = map[string]any{"owner": "noodle.swap-manager", "operation": "completed_host_retirement_readback", "argv": next}
 		return result, nil
 	}
-	if phase == "empty_actor_observed" {
+	if phase == "empty_actor_observed" || pending {
 		if !apply {
 			result["status"], result["commits"] = "eligible", actor["commits"]
 			return result, nil
