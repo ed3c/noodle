@@ -59,10 +59,9 @@ func (h *noodleHost) applyHostFinish(c *hostContext, runErr, releaseErr error) {
 		if h.budget != nil {
 			h.budget.Unregister(c.receipt.ContextID)
 		}
-		if h.shouldRetireCompletedGoal(c) {
-			if err := h.startCompletedGoalRetirement(); err != nil {
-				fmt.Fprintln(os.Stderr, "automatic Goal retirement needs original readback:", err)
-			}
+		if len(h.contexts) == 0 {
+			h.completedRetirement = h.shouldRetireCompletedGoal(c)
+			h.advanceCompletedGoalRetirement()
 		}
 	}
 }
