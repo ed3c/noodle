@@ -149,6 +149,7 @@ type noodleHost struct {
 	openShell               *loopruntime.OpenShellGateway
 	openShellProfile        *loopruntime.OpenShellProfile
 	blocked                 bool
+	completedRetirement     bool
 	shutdown                *hostShutdown
 	codeOnlyResult          <-chan error
 	newRuntime              func(string, string, config.Config, loop.Dependencies) hostRuntime
@@ -594,6 +595,7 @@ func serveHostWithSampler(shutdownRequested context.Context, sampler admission.S
 				fmt.Fprintln(os.Stderr, "OpenShell gateway custody retained:", err)
 			}
 			h.cleanupAutomaticContexts(ctx)
+			h.advanceCompletedGoalRetirement()
 		case id := <-h.completed:
 			if c := h.contexts[id]; c != nil && c.done != nil {
 				select {

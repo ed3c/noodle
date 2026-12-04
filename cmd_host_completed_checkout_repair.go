@@ -36,7 +36,7 @@ type legacyCompletedCheckout struct {
 	sources    map[string]loopruntime.SessionReadbackFileRef
 }
 
-func readLegacyCompletedCheckout(ctx context.Context, project, requestFile, instance string, tool archive.FileRef) (legacyCompletedCheckout, error) {
+func readLegacyCompletedCheckout(ctx context.Context, project, requestFile, instance string, tool, inventory archive.FileRef) (legacyCompletedCheckout, error) {
 	var result legacyCompletedCheckout
 	if !validPoolID(instance) {
 		return result, errors.New("original cleanup instance must be explicit")
@@ -61,8 +61,11 @@ func readLegacyCompletedCheckout(ctx context.Context, project, requestFile, inst
 	g := pool.Generations[instance]
 	if pool.Active != instance || g.State != "active" || len(pool.Queue) != 0 || g.Process.PID != owner.Current.HostPID ||
 		g.Process.SessionID != instance || g.Process.StartedAt.IsZero() || g.SourceService != nil ||
-		entry.State != "owned" || entry.MaintenanceHold != "" || len(pool.Owners) != 1 || entry.ContextInputs == nil {
-		return result, errors.New("original dedicated Host owner is not available for completed checkout repair")
+		entry.State != "owned" || entry.MaintenanceHold != "" || entry.ContextInputs == nil {
+		return result, errors.New("original active Host owner is not available for completed checkout repair")
+	}
+	if err := verifyCompletedCheckoutScope(pool, binding.RequestID, inventory != (archive.FileRef{})); err != nil {
+		return result, err
 	}
 	kernel, err := readCompletedCheckoutKernel(ctx, g)
 	if err != nil {
@@ -277,7 +280,7 @@ func (r legacyCompletedCheckout) unreservedCheckout(ctx context.Context) (archiv
 
 func repairLegacyCompletedCheckout(ctx context.Context, project, requestFile, instance string, tool, inventory archive.FileRef, apply bool) (map[string]any, error) {
 	result := map[string]any{"schema": 1, "owner": "noodle.swap-manager", "status": "refused", "effects": []string{}}
-	repair, err := readLegacyCompletedCheckout(ctx, project, requestFile, instance, tool)
+	repair, err := readLegacyCompletedCheckout(ctx, project, requestFile, instance, tool, inventory)
 	if err != nil {
 		return result, err
 	}
@@ -388,7 +391,7 @@ func repairLegacyCompletedCheckout(ctx context.Context, project, requestFile, in
 		return result, nil
 	}
 
-	fresh, err := readLegacyCompletedCheckout(ctx, project, requestFile, instance, tool)
+	fresh, err := readLegacyCompletedCheckout(ctx, project, requestFile, instance, tool, inventory)
 	if err != nil || !reflect.DeepEqual(repair.checkout, fresh.checkout) ||
 		!reflect.DeepEqual(repair.sources, fresh.sources) || !repair.kernel.SameGeneration(fresh.kernel) {
 		return result, errors.Join(errors.New("original checkout or Host sources changed at pause"), err)
@@ -408,6 +411,13 @@ func repairLegacyCompletedCheckout(ctx context.Context, project, requestFile, in
 	}
 	defer controlLock.Close()
 	if err = verifyCompletedCheckoutHold(ctx, fresh, pausePath); err != nil {
+		return result, err
+	}
+	pool, err := readHostPool(fresh.owner.HostRoot)
+	if err != nil {
+		return result, err
+	}
+	if err = verifyCompletedCheckoutScope(pool, fresh.owner.Current.RequestID, inventory != (archive.FileRef{})); err != nil {
 		return result, err
 	}
 

@@ -6,8 +6,53 @@ import (
 	"os"
 	"os/exec"
 
+	"github.com/poteto/noodle/internal/admission"
 	loopruntime "github.com/poteto/noodle/runtime"
 )
+
+func completedGoalRetirementReady(records []admission.Resident) (bool, error) {
+	waiting := false
+	for _, resident := range records {
+		if len(resident.Contexts) != 0 {
+			return false, errors.New("original resident effects or consumers unresolved")
+		}
+		for _, consumer := range resident.ConsumerLeases {
+			if consumer.State != "released" {
+				return false, errors.New("original resident consumer lease unresolved")
+			}
+		}
+		switch {
+		case resident.State == "exited":
+		case resident.State == "stopping" && resident.StopRequested != "":
+			waiting = true
+		default:
+			return false, errors.New("original resident effects or consumers unresolved")
+		}
+	}
+	return !waiting, nil
+}
+
+func (h *noodleHost) advanceCompletedGoalRetirement() {
+	if !h.completedRetirement || len(h.contexts) != 0 || h.shutdown != nil || h.codeOnlyResult != nil {
+		return
+	}
+	records, err := h.residents.Snapshot()
+	if err == nil {
+		var ready bool
+		ready, err = completedGoalRetirementReady(records)
+		if err == nil && !ready {
+			// The resident waiter will wake the actor after recording process-group exit.
+			return
+		}
+	}
+	h.completedRetirement = false
+	if err == nil {
+		err = h.startCompletedGoalRetirement()
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "automatic Goal retirement needs original readback:", err)
+	}
+}
 
 func (h *noodleHost) startCompletedGoalRetirement() error {
 	pool, err := readHostPool(h.rolling.root)
